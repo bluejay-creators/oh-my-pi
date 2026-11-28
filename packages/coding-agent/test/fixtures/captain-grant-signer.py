@@ -39,7 +39,8 @@ try:
                                 ("expired", "user-verified", 60)):
         action = {"tool": "shell", "command": "echo " + name, "cwd": str(home.resolve())}
         offer = cs.signer_call({"op": "freeze_action_offer", "action": action, "role": "testrole",
-                                "host": socket.gethostname().split(".")[0], "namespace": "work", "ttl": ttl})
+                                "host": socket.gethostname().split(".")[0], "namespace": "work", "ttl": ttl,
+                                "requester": {"label": "UNVERIFIED", "role": "testrole", "pane": "request-pane"}})
         if not offer.get("ok"):
             raise RuntimeError(offer)
         key, kid = private[presence]

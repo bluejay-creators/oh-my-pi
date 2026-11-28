@@ -1864,9 +1864,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly #grantCwds = new WeakMap<object, string>();
 
 	/** Freeze the native execution cwd once; only the grant-approved input carries this private binding. */
-	async prepareCaptainGrant(input: BashToolInput): Promise<{ params: BashToolInput; cwd: string } | undefined> {
+	async prepareCaptainGrant(input: BashToolInput, signal?: AbortSignal): Promise<{ params: BashToolInput; cwd: string } | undefined> {
 		try {
+			if (signal?.aborted) return undefined;
 			const cwd = await fs.promises.realpath(resolveCommandCwd(input.cwd, this.session.cwd, false));
+			if (signal?.aborted) return undefined;
 			const params = { ...input, cwd };
 			this.#grantCwds.set(params, cwd);
 			return { params, cwd };

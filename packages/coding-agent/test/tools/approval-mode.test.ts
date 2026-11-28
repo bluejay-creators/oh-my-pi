@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,6 +31,16 @@ function textOf(result: { content?: ReadonlyArray<{ type: string; text?: string 
 		if (block.type === "text" && typeof block.text === "string") return block.text;
 	}
 	return "";
+}
+
+function deferRealpath(target: string, pending: Promise<string>) {
+	const original = fs.promises.realpath;
+	const implementation = ((value: fs.PathLike, options?: fs.ObjectEncodingOptions | fs.BufferEncodingOption | BufferEncoding | null) => {
+		const encoding = typeof options === "string" ? options : options?.encoding;
+		if (value !== target) return encoding === "buffer" ? original(value, { encoding: "buffer" }) : original(value, encoding);
+		return pending.then(path => encoding === "buffer" ? Buffer.from(path) : path);
+	}) as typeof original;
+	return spyOn(fs.promises, "realpath").mockImplementation(implementation);
 }
 
 describe("tools.approvalMode setting", () => {
@@ -115,6 +125,40 @@ describe("tools.approvalMode setting", () => {
 			if (oldRole === undefined) delete process.env.OMP_CAPTAIN_GRANT_ROLE;
 			else process.env.OMP_CAPTAIN_GRANT_ROLE = oldRole;
 		}
+	});
+
+	it("includes stalled cwd realpath preparation in the shared one-second grant deadline", async () => {
+		const delayedCwd = path.join(tempDir, "delayed-cwd");
+		fs.mkdirSync(delayedCwd);
+		const pending = Promise.withResolvers<string>();
+		const realpath = deferRealpath(delayedCwd, pending.promise);
+		const started = performance.now();
+		try {
+			await expect(bashTool().execute("grant-cwd-deadline", { command: "echo prompt", cwd: delayedCwd },
+				undefined, undefined, { settings: approvalSettings({
+					"tools.approval": { bash: "prompt" },
+					"tools.captainGrant": { enabled: true, file: path.join(tempDir, "missing-test-policy.json") },
+				}) } as AgentToolContext)).rejects.toThrow(/requires approval but no interactive UI available/);
+			expect(performance.now() - started).toBeLessThan(1400);
+			expect(realpath).toHaveBeenCalledWith(delayedCwd);
+		} finally {
+			realpath.mockRestore();
+			pending.resolve(delayedCwd);
+		}
+	});
+
+	it("discards cwd preparation that finishes after its grant signal was aborted", async () => {
+		const delayedCwd = path.join(tempDir, "aborted-cwd");
+		const pending = Promise.withResolvers<string>();
+		const realpath = deferRealpath(delayedCwd, pending.promise);
+		const controller = new AbortController();
+		try {
+			const preparing = (bashTool() as unknown as BashTool).prepareCaptainGrant(
+				{ command: "echo prompt", cwd: delayedCwd }, controller.signal);
+			controller.abort();
+			pending.resolve(delayedCwd);
+			expect(await preparing).toBeUndefined();
+		} finally { realpath.mockRestore(); }
 	});
 
 	it("pins the workspace-root alias using the same cwd that native bash executes", async () => {

@@ -59,13 +59,14 @@ function fixture(passkey = false) {
 	}];
 	const expected = {
 		action: { tool: "shell" as const, command: "git push origin review", cwd: "/srv/review" },
-		role: "reviewer", nonce: "ab".repeat(32), callId: "tool-123", now: NOW,
+		nonce: "ab".repeat(32), callId: "tool-123", now: NOW,
 	};
 	const actionHash = digest(expected.action);
 	const intent = { action_sha256: actionHash, purpose: "captain.tool.call/v1" };
 	const card = {
 		card_id: `act-${"a".repeat(32)}`, kind: "action", question: null,
 		options: [{ label: "Allow" }, { label: "Deny" }], action: { ...expected.action },
+		requester: { label: "UNVERIFIED", role: "reviewer", pane: "request-pane" },
 	};
 	const grant = {
 		v: 2, grant_id: "TEST-grant", nonce: "abcdefghijklmnopqrstuv", issued_to: 'Agent::"reviewer"',
@@ -122,6 +123,21 @@ describe("verifyCaptainGrantProof", () => {
 		expect(verifyCaptainGrantProof({ ...f.result, role: "attacker", presence: "none" }, f.pins, f.expected)).toBe(true);
 	});
 
+	it("requires UNVERIFIED role/pane metadata but never authenticates a spending role", () => {
+		const f = fixture();
+		f.result.bundle.card_view.requester.role = "another-role";
+		f.result.bundle.grant.issued_to = 'Agent::"another-role"';
+		f.resign();
+		expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(true);
+		f.result.bundle.card_view.requester.label = "VERIFIED";
+		f.resign();
+		expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(false);
+		const missing = fixture();
+		Reflect.deleteProperty(missing.result.bundle.card_view, "requester");
+		missing.resign();
+		expect(verifyCaptainGrantProof(missing.result, missing.pins, missing.expected)).toBe(false);
+	});
+
 	it("accepts the runtime's one-item grants array bundle shape", () => {
 		const f = fixture();
 		const { bundle, card_view, ...item } = f.result.bundle;
@@ -137,10 +153,10 @@ describe("verifyCaptainGrantProof", () => {
 		expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(false);
 	});
 
-	it("binds the caller nonce, role, command, cwd and any signed call id", () => {
+	it("binds the caller nonce, command, cwd and any signed call id", () => {
 		const f = fixture();
 		for (const changed of [
-			{ nonce: "cd".repeat(32) }, { role: "another-role" }, { callId: "tool-456" },
+			{ nonce: "cd".repeat(32) }, { callId: "tool-456" },
 			{ action: { ...f.expected.action, command: "git push origin main" } },
 			{ action: { ...f.expected.action, cwd: "/srv/other" } },
 		]) expect(verifyCaptainGrantProof(f.result, f.pins, { ...f.expected, ...changed })).toBe(false);

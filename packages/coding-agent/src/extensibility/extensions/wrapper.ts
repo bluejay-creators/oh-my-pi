@@ -27,7 +27,7 @@ import {
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
-import { spendCaptainGrant } from "../../tools/captain-grant";
+import { spendCaptainGrant, withCaptainGrantDeadline } from "../../tools/captain-grant";
 import type { BashTool, BashToolInput } from "../../tools/bash";
 import { cfgToolsCaptainGrant } from "../../tools/settings";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -420,21 +420,24 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		if (approvalCheck.required && resolved.policy === "prompt" && this.tool.name === "bash" &&
 			pendingSafetyChecks.length === 0 && approvalSettings && cfgToolsCaptainGrant.get(approvalSettings).enabled === true) {
 			const nativeBash = this.tool as unknown as Partial<Pick<BashTool, "prepareCaptainGrant">>;
-			const prepared = await nativeBash.prepareCaptainGrant?.(effectiveParams as unknown as BashToolInput);
-			if (prepared) {
-				const canonical = resolveApproval(this.tool, prepared.params, approvalMode, userPolicies,
+			const prepared = await withCaptainGrantDeadline(async grantSignal => {
+				const candidate = await nativeBash.prepareCaptainGrant?.(effectiveParams as unknown as BashToolInput, grantSignal);
+				if (!candidate || grantSignal.aborted) return undefined;
+				const canonical = resolveApproval(this.tool, candidate.params, approvalMode, userPolicies,
 					approvalGrants, restrictions, context);
 				if (canonical.policy === "deny") {
 					cancelPreflight();
 					throw denyError(canonical, this.tool.name);
 				}
-				if (canonical.policy === "prompt" && await spendCaptainGrant(
-					prepared.params, prepared.cwd, toolCallId,
-					context?.sessionManager?.getSessionId() ?? this.runner.sessionId ?? "", approvalSettings, signal,
-				)) {
-					effectiveParams = prepared.params as Static<TParameters>;
-					approvalCheck.required = false;
-				}
+				if (canonical.policy !== "prompt" || !await spendCaptainGrant(
+					candidate.params, candidate.cwd, toolCallId,
+					context?.sessionManager?.getSessionId() ?? this.runner.sessionId ?? "", approvalSettings, grantSignal,
+				) || grantSignal.aborted) return undefined;
+				return candidate;
+			}, signal);
+			if (prepared) {
+				effectiveParams = prepared.params as Static<TParameters>;
+				approvalCheck.required = false;
 			}
 		}
 

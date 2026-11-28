@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Settings } from "../../src/config/settings";
-import { requestCaptainGrantProof, spendCaptainGrant } from "../../src/tools/captain-grant";
+import { currentCaptainGrantSpender, requestCaptainGrantProof, spendCaptainGrant } from "../../src/tools/captain-grant";
 import { type GrantPin, captainShellActionDigest } from "../../src/tools/captain-grant-proof";
 import { extractGrantApprovalShellSegment } from "../../src/tools/shell-tokenize";
 
@@ -28,7 +28,7 @@ describe("captain grant native configuration", () => {
 			const result = await requestCaptainGrantProof({
 				argv: body === null ? ["/tmp/missing-captain-grant-helper"] : [python, "-c", body],
 				env: { PATH: "/usr/bin:/bin" }, action: { tool: "shell", command: "echo valid", cwd: "/tmp" },
-				role: "testrole", callId: "test-call", nonce: "ab".repeat(32), pins: [],
+				spender: currentCaptainGrantSpender("test-session"), callId: "test-call", nonce: "ab".repeat(32), pins: [],
 			});
 			expect(result).toBeUndefined();
 			expect(performance.now() - start).toBeLessThan(1400);
@@ -103,20 +103,30 @@ describe.skipIf(!runtime)("captain grant TEST signer/native proof integration", 
 		Object.assign(process.env, saved);
 		if (home) rmSync(home, { recursive: true, force: true });
 	});
-	async function spend(command: string, cwd = home, role = "testrole"): Promise<boolean> {
+	async function spend(command: string, cwd = home): Promise<boolean> {
 		const action = { tool: "shell" as const, command, cwd };
 		const nonce = randomBytes(32).toString("hex");
 		return await requestCaptainGrantProof({
 			argv: [python, join(runtime!, "bin/captain-grant")], env: { ...process.env }, action,
-			role, callId: "test-call", nonce, pins,
+			spender: currentCaptainGrantSpender("spending-session"), callId: "test-call", nonce, pins,
 		}) !== undefined;
 	}
-	it("rejects wrong cwd, role and exact bytes without spending; a native-verified UV proof allows once", async () => {
+	it("keeps exact-action binding and permits any role environment to spend the UV grant once", async () => {
 		expect(await spend("echo valid", "/tmp")).toBe(false);
-		expect(await spend("echo valid", home, "another-role")).toBe(false);
 		expect(await spend("echo valid ")).toBe(false);
+		process.env.FM_ROLE = "different-role";
+		process.env.OMP_CAPTAIN_GRANT_ROLE = "another-role";
+		process.env.HERDR_PANE_ID = "spending-pane";
 		expect(await spend("echo valid")).toBe(true);
 		expect(await spend("echo valid")).toBe(false);
+	});
+	it("records the actual spending session, pid and pane alongside UNVERIFIED requester metadata", () => {
+		const events = readFileSync(join(home, "state/log.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+		const use = events.find(event => event.op === "use" && event.result === "used");
+		expect(use.spender).toEqual({ label: "UNVERIFIED", session_id: "spending-session", pid: process.pid, pane: "spending-pane" });
+		const frozen = events.find(event => event.op === "freeze_action_offer" && event.offer.card_view.action.command === "echo valid");
+		expect(frozen.offer.card_view.requester).toEqual({ label: "UNVERIFIED", role: "testrole", pane: "request-pane" });
+		expect(use.spender.pane).not.toBe(frozen.offer.card_view.requester.pane);
 	});
 	it("refuses integrity-only and v1 answers", async () => {
 		expect(await spend("echo web")).toBe(false);

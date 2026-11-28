@@ -31,8 +31,22 @@ export interface CaptainShellAction {
 	cwd: string;
 }
 
+export interface CaptainGrantRequester {
+	readonly label: "UNVERIFIED";
+	readonly role: string;
+	readonly pane: string | null;
+}
+
+export interface CaptainGrantSpender {
+	readonly label: "UNVERIFIED";
+	readonly session_id: string;
+	readonly pid: number;
+	readonly pane: string | null;
+}
+
 export interface VerifiedCaptainGrantProof {
 	readonly receipt: { readonly grant_id: string; readonly card_id: string; readonly signer_seq: number };
+	readonly bundle: { readonly card_view: { readonly requester: CaptainGrantRequester } };
 }
 
 /** The same RFC 8785 action digest as fm_captain_action.action_sha256; no command normalization. */
@@ -429,7 +443,7 @@ export async function trustedGrantPins(pinsPath: string): Promise<readonly Grant
 export function verifyCaptainGrantProof(
 	result: unknown,
 	pins: readonly GrantPin[],
-	expected: { action: { tool: "shell"; command: string; cwd: string }; role: string; nonce: string; callId: string; now?: number },
+	expected: { action: { tool: "shell"; command: string; cwd: string }; nonce: string; callId: string; now?: number },
 ): result is VerifiedCaptainGrantProof {
 	try {
 		// Also rejects accessors, non-JSON values, invalid Unicode and non-integer signed documents.
@@ -438,7 +452,7 @@ export function verifyCaptainGrantProof(
 		const reply = result as ObjectValue;
 		need(reply.decision === "allow");
 		const now = expected.now ?? Date.now() / 1000;
-		need(Number.isFinite(now) && now >= 0 && ID.test(expected.role) && CALL_ID.test(expected.callId) &&
+		need(Number.isFinite(now) && now >= 0 && CALL_ID.test(expected.callId) &&
 			/^[0-9a-f]{32,128}$/.test(expected.nonce));
 		const action = object(expected.action, ["tool", "command", "cwd"]);
 		need(action.tool === "shell" && typeof action.command === "string" && action.command.length > 0 &&
@@ -470,13 +484,17 @@ export function verifyCaptainGrantProof(
 			object(bundle, ["bundle", "card_view", "grant", "envelope", "sig", "kid"], ["webauthn"]);
 			item = bundle;
 		}
-		const card = object(bundle.card_view, ["card_id", "kind", "question", "options", "action"]);
+		const card = object(bundle.card_view, ["card_id", "kind", "question", "options", "action", "requester"]);
 		need(card.kind === "action" && typeof card.card_id === "string" && /^act-[0-9a-f]{32}$/.test(card.card_id) &&
 			card.question === null && jcs(card.options) === '[{"label":"Allow"},{"label":"Deny"}]' && jcs(card.action) === jcs(action));
+		const requester = object(card.requester, ["label", "role", "pane"]);
+		need(requester.label === "UNVERIFIED" && typeof requester.role === "string" && ID.test(requester.role) &&
+			(requester.pane === null || (typeof requester.pane === "string" && requester.pane.length <= 200 &&
+				unicode(requester.pane) && !/[\u0000-\u001f\u007f]/.test(requester.pane))));
 		const cardHash = hash(card);
 		const grant = object(item.grant, ["v", "grant_id", "nonce", "issued_to", "parent", "authorization_details", "limits", "presence", "kid", "tier"]);
 		need(grant.v === 2 && (grant.tier === 1 || grant.tier === 2) && grant.presence === "user-verified" &&
-			grant.issued_to === `Agent::"${expected.role}"` && grant.kid === item.kid &&
+			grant.issued_to === `Agent::"${requester.role}"` && grant.kid === item.kid &&
 			typeof grant.grant_id === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(grant.grant_id) &&
 			typeof grant.nonce === "string" && /^[A-Za-z0-9_-]{22}$/.test(grant.nonce));
 		const parent = object(grant.parent, ["card_id", "card_sha256"]);
