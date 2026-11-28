@@ -149,6 +149,12 @@ export const cfgBashAllowCompoundCommands = register({
 	},
 });
 
+// Execution reads these exclusively from getGlobalSettings(), never the merged project view.
+export const cfgBashCmdcheckEnabled = register({ id: "bash.cmdcheck.enabled", type: "boolean", default: false });
+export const cfgBashCmdcheckPath = register({ id: "bash.cmdcheck.path", type: "string", default: undefined });
+export const cfgBashCmdcheckPolicy = register({ id: "bash.cmdcheck.policy", type: "string", default: undefined });
+export const cfgBashCmdcheckTimeoutMs = register({ id: "bash.cmdcheck.timeoutMs", type: "number", default: 1000 });
+
 export const cfgBashAutoBackgroundEnabled = register({
 	id: "bash.autoBackground.enabled",
 	protocolDefault: ["rpc"],

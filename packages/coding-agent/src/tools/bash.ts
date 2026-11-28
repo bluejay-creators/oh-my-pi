@@ -68,6 +68,7 @@ import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { checkBashInterception } from "./bash-interceptor";
+import { checkBashCommand } from "./bash-cmdcheck";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { resolveEvalBackends } from "./eval-backends";
@@ -1917,6 +1918,29 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Sync approval sees configured/process PATH, not persistent-shell/direnv exports.
 		// Execution has the latter via #sessionSeed; this snapshot limitation is deliberate.
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const checked = checkBashCommand(this.session.settings, command,
+			resolveCommandCwd(input.cwd, this.session.cwd, false), searchPath);
+		if (checked?.verdict === "deny") {
+			return { tier: "exec", override: true, policy: "deny", reason: "Blocked by command checker" };
+		}
+		if (checked?.verdict === "allow" && (checked.class === "read" || checked.class === "quoted-data")) {
+			// All operator denies win, even behind an earlier allow/prompt or a
+			// semantic exception in the existing engine. Project rules cannot grant.
+			const denies = authority.rules.filter(rule => rule.approval === "deny");
+			const denySegments = ordinaryEnvApprovalSegments(
+				compoundSegments ?? extractApprovalShellSegments(command), searchPath, base);
+			const innerCommand = ordinaryEnvApprovalLine(command, denySegments);
+			const legacyDeny = [command, ...(innerCommand === command ? [] : [innerCommand])]
+				.flatMap(source => legacyBashAssessment(source, denies, authority.allowedEnvVars, compoundEnabled).restrictions)
+				.find(restriction => restriction.rule.approval === "deny")?.rule;
+			const argvDeny = resolveArgvBashPatternDecision(command, compoundSegments, denies,
+				authority.allowedEnvVars, base, undefined, denySegments, searchPath);
+			const deny = legacyDeny ?? (argvDeny.kind === "deny" ? argvDeny.rule : undefined);
+			if (deny) {
+				return { tier: "exec", override: true, policy: "deny", reason: `Blocked by bash pattern: ${deny.match}` };
+			}
+			return { tier: "write", policy: "allow" };
+		}
 		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
@@ -2897,6 +2921,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		let command = rawCommand;
+		const approvalCwd = cwd;
 		// The session this call belongs to, captured before any await: a session
 		// change while the call waits must not move it into the new session's
 		// shell, nor hand it the new session's identity.
@@ -3033,7 +3058,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand });
+		const approval = this.approval({ command: rawCommand, cwd: approvalCwd });
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;

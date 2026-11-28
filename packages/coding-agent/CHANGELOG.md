@@ -8,6 +8,8 @@
 
 ### Added
 
+- An opt-in global `bash.cmdcheck` front layer runs `agent-cmdcheck` without a shell. Only `read` and `quoted-data` allows bypass prompts, operator denies still win, and unavailable/deferred checks preserve existing approval behavior. Configure absolute `path` and `policy`, `enabled: true`, and optional `timeoutMs` (default and maximum 1000).
+- The checker receives configured/process `PATH` as a `snapshot`, not a persistent-shell environment guarantee. It must defer for untrusted preceding PATH entries or ancestor `.envrc`/`.env`; an earlier deliberate persistent-shell PATH export remains outside that synchronous snapshot.
 - Dictation now works with xAI speech-to-text models such as `xai-oauth/grok-voice-transcribe-2.0` ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
