@@ -148,6 +148,83 @@ In the interactive UI the prompt docks above the composer until answered with a 
 
 An Ask and remember prompt with grants lists the **Remember across sessions** toggle and the grant choices above **Approve Once**, which is highlighted on mount. `Enter` on the toggle flips it, and the grant labels switch to their **Always …** forms. `Ctrl+Enter` still approves only this call.
 
+### One-shot captain grants
+
+Captain ruling fm-reo41: "yes". Immediately before a final native **bash prompt**, omp may spend an
+exact-command captain grant. Native denies and already-allowed calls never invoke the helper.
+Only a literal, stateless single command is eligible; compounds, wrappers and uncertain expansion still prompt.
+BashTool resolves its own cwd semantics once (including the `/` workspace alias), canonicalizes symlinks,
+and privately binds that same canonical directory to both authorization and execution.
+
+The helper is not an approval oracle. Omp independently verifies the UV v2 card/grant and fresh v2 spend
+receipt against pinned ES256 keys (including WebAuthn UV assertions), binding the exact command bytes, cwd,
+caller-generated nonce, grant/card id and spend sequence. It requires one use, no retries,
+and an unexpired validity window no longer than 15 minutes. Integrity-only and v1 ask grants cannot allow.
+Missing helpers, missing proofs, errors, malformed replies or a one-second deadline retain the normal prompt.
+The shared deadline starts **before cwd realpath preparation**; late or aborted preparation cannot allow execution.
+
+**Role and pane are not authenticated.** A same-UID channel cannot prove which role owns a pane.
+The signed card's `requester: {label:"UNVERIFIED", role, pane}` is audit metadata, not execution authority.
+Renderers must say **UNVERIFIED requesting role/pane**. A pane with any role environment may spend a valid
+grant for the exact approved action; the role is checked only for consistency within the signed card/grant.
+Same-UID callers can also forge identity claims in audit records.
+
+**Identical command bytes and cwd do not pin env, PATH or session state**, and do not prove identical effects.
+These grants authorize the exact recorded action, not a stronger isolated execution environment.
+The signer atomically logs `spender: {label:"UNVERIFIED", session_id, pid, pane}` with the spend, while omp logs
+requester/spender observations and card/grant/spend ids. Spend audit entries contain no command text.
+
+The `tools.captainGrant.enabled` setting defaults to `false`. Enabling it also requires a complete root-installed
+policy, selected by `tools.captainGrant.file` (default `/Library/Application Support/CaptainSigner/omp-grant-policy.json`).
+Omp verifies the policy file and **every parent directory** are root-owned and not group/other/pane-writable;
+a project setting selecting a user-owned policy fails closed. No helper, pins or verifier policy is
+selected from pane environment, and the helper inherits no pane environment.
+
+The captain-run root `captain-signer-install` step writes that policy beside the existing pins, mode `0644`.
+It is not installed or activated by Home Manager. The policy names a fixed helper, an interpreter allowlist,
+and the endpoint/pin paths; no generic shell is accepted:
+
+| Root policy field | Meaning |
+| --- | --- |
+| `helper`, `interpreters` | Fixed absolute installed Python helper and trusted Python interpreter allowlist; no PATH lookup |
+| `pins`, `presencePolicy` | Absolute immutable pinned keys and policy files |
+| `signerSocket`, `delivery` | Explicit signer endpoint and `signer-ledger` answer delivery; never a pane bundle path |
+| `auditHome` | Optional helper audit directory |
+
+The helper, interpreters, pins and policy chains must also be immutable root-controlled paths with protected parents.
+An incomplete or invalid policy remains inert and prompts normally. No same-UID role service or pane registry
+is trusted as an authentication channel or required to spend the exact-action grant.
+
+Approved phone answers import directly into the signer ledger; no bundle file is delivered to a pane.
+Within the same one-second deadline, omp computes `sha256(JCS({tool:"shell",command,cwd}))`, discovers the
+decided card with `offer-status --action-sha256`, then authorizes that exact `--card-id`.
+The offer publisher must use the gate's **already canonical** cwd, the same host and call id, and a TTL
+no longer than 900 seconds (600 recommended). Local offer boundaries should reject non-realpath cwd;
+never reinterpret a raw `/` workspace alias or recanonicalize frozen/signed action bytes.
+
+The proof-export helper options are an agent-runtime prerequisite. Jarvis's phone UV shell-action card and
+delivery surface remain a separate missing UI dependency. Tests use fresh TEST keys and isolated signer
+state; they never enable a production trust bypass or touch the installed signer. Set `OMP_TEST_CAPTAIN_RUNTIME`
+only for the test harness to point at the prerequisite checkout.
+
+### Typed action verification
+
+`verifyCaptainGrant(actionKind, actionObject, hostContext)` is the shared verifier. Root policy/pins, UV signatures,
+fresh omp nonce, the single atomic spend and audit recording are independent of the action kind.
+The bash hook is one caller: it supplies exact shell bytes and BashTool's pinned canonical cwd.
+
+| Kind | Canonical action | Maximum validity | Signed tier |
+| --- | --- | --- | --- |
+| `shell` | `{tool:"shell", command, cwd}` | 900 seconds | 1 or 2, always UV |
+| `browser.submit` | `{tool:"browser.submit", profile, url, form_digest, target:{selector, frame_path}}` | 600 seconds | 2, always UV |
+
+`browser.submit` is registered **only at the schema/core level**. There is no browser caller, no submit hook,
+and no browser execution enabled by this change. `profile` is a trust-class id; `url` is canonical origin plus path,
+without query, fragment or credentials; `form_digest` is lowercase SHA-256 of JCS of the field→value map as read back;
+and `frame_path` is an ordered selector array (empty for the top frame).
+The `tool` discriminator is included in the action digest, so shell and browser grants cannot satisfy one another.
+No runtime helper default changes: shell behavior and its 900-second limit are preserved.
+
 ### Unanswered approvals
 
 `tools.approvalTimeout` sets an interactive approval deadline in seconds. It defaults to `0` (no deadline); leaving it unset also preserves the unlimited wait. For unattended fleet panes:

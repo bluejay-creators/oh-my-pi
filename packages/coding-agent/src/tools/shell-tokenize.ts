@@ -351,6 +351,13 @@ export function extractLiteralAndChainSegments(command: string): LiteralShellCom
 	return extractStrictLiteralShellSegments(command, false);
 }
 
+/** One wholly literal, stateless command: exact-action grants never cover shell lists or wrappers. */
+export function extractGrantApprovalShellSegment(command: string): LiteralShellCommandSegment | null {
+	const segments = extractStrictLiteralShellSegments(command, false, true);
+	const segment = segments?.length === 1 ? segments[0] : undefined;
+	return segment && !isShellEnvironmentAssignment(segment.argv[0]) ? segment : null;
+}
+
 /**
  * The semantic-exception boundary: only an initial literal `cd <path>` chain
  * connected by `&&` and its first non-cd command are eligible. Later commands cannot affect an
@@ -369,6 +376,7 @@ export function extractSimpleApprovalShellSegments(command: string): LiteralShel
 function extractStrictLiteralShellSegments(
 	command: string,
 	simpleApproval: boolean,
+	allowSingle = false,
 ): LiteralShellCommandSegment[] | null {
 	for (let i = 0; i < command.length; i++) {
 		const code = command.charCodeAt(i);
@@ -551,7 +559,7 @@ function extractStrictLiteralShellSegments(
 		token += ch;
 	}
 
-	if (quote || !pushSegment(command.length) || (!simpleApproval && segments.length < 2)) return null;
+	if (quote || !pushSegment(command.length) || (!simpleApproval && !allowSingle && segments.length < 2)) return null;
 	return segments;
 }
 

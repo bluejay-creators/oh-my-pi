@@ -1861,6 +1861,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
+	readonly #grantCwds = new WeakMap<object, string>();
+
+	/** Freeze the native execution cwd once; only the grant-approved input carries this private binding. */
+	async prepareCaptainGrant(input: BashToolInput, signal?: AbortSignal): Promise<{ params: BashToolInput; cwd: string } | undefined> {
+		try {
+			if (signal?.aborted) return undefined;
+			const cwd = await fs.promises.realpath(resolveCommandCwd(input.cwd, this.session.cwd, false));
+			if (signal?.aborted) return undefined;
+			const params = { ...input, cwd };
+			this.#grantCwds.set(params, cwd);
+			return { params, cwd };
+		} catch {
+			return undefined;
+		}
+	}
 	/**
 	 * The interceptor message for a call, checking the raw command and the one after a leading
 	 * `cd … &&` so the wrapper hides neither shell-navigation rules nor the dedicated-tool command.
@@ -1913,7 +1928,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: undefined;
 		const compoundEnabled = !!shell && isPosixShell(shell);
 		const compoundSegments = compoundEnabled ? extractApprovalShellSegments(command) : null;
-		const base = input.cwd ? resolveToCwd(input.cwd, this.session.cwd) : this.session.cwd;
+		const base = this.#grantCwds.get(input) ?? (input.cwd ? resolveToCwd(input.cwd, this.session.cwd) : this.session.cwd);
 		// Sync approval sees configured/process PATH, not persistent-shell/direnv exports.
 		// Execution has the latter via #sessionSeed; this snapshot limitation is deliberate.
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
@@ -2875,6 +2890,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			signal,
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
 			ctx,
+			this.#grantCwds.get(input),
 		);
 		return { ...result, details: stamp(result.details) };
 	}
@@ -2895,6 +2911,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
+		grantCwd?: string,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		let command = rawCommand;
 		// The session this call belongs to, captured before any await: a session
@@ -3037,7 +3054,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
+		const commandCwd = grantCwd ?? virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
 		if (cwd) ran.cwd = commandCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;

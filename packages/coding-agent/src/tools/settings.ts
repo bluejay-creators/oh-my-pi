@@ -304,6 +304,28 @@ export const cfgToolsApproval = register({
 	},
 });
 
+/** Paths are explicit: no executable, pins, role or verifier policy is selected from pane environment. */
+export interface CaptainGrantSelection extends Readonly<Record<string, string | boolean | undefined>> {
+	enabled?: boolean;
+	file?: string;
+}
+
+export const DEFAULT_CAPTAIN_GRANT_POLICY = "/Library/Application Support/CaptainSigner/omp-grant-policy.json";
+
+export const cfgToolsCaptainGrant = register({
+	id: "tools.captainGrant",
+	type: "record",
+	default: { enabled: false, file: DEFAULT_CAPTAIN_GRANT_POLICY } as CaptainGrantSelection,
+	validate: raw => {
+		if (raw === undefined) return;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+			Object.entries(raw).some(([key, value]) =>
+				key === "enabled" ? typeof value !== "boolean" : key !== "file" || typeof value !== "string" || !value)) {
+			throw new Error("tools.captainGrant accepts only enabled (boolean) and file (policy path)");
+		}
+	},
+});
+
 // Default tool approval mode (interaction tab, but governs the tool wrapper).
 //   "always-ask"        — auto-approves read-tier tools only; prompts for write/exec.
 //   "always-ask-cached" — like always-ask, but file reads and writes can be approved
