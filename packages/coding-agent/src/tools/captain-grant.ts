@@ -4,9 +4,10 @@ import { isAbsolute } from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { getTerminalId } from "../utils/ttyid";
-import { type CaptainGrantRequester, type CaptainGrantSpender, type CaptainShellAction, type GrantPin, captainShellActionDigest, parseCaptainGrantJson, trustedGrantExecutable, trustedGrantFile, trustedGrantPins, verifyCaptainGrantProof } from "./captain-grant-proof";
+import { type CaptainGrantRequester, type CaptainGrantSpender, type GrantPin, parseCaptainGrantJson, trustedGrantExecutable, trustedGrantFile, trustedGrantPins, verifyCaptainGrantProof } from "./captain-grant-proof";
 import { cfgToolsCaptainGrant, DEFAULT_CAPTAIN_GRANT_POLICY } from "./settings";
 import { extractGrantApprovalShellSegment } from "./shell-tokenize";
+import { type CaptainGrantAction, type CaptainGrantActionKind, captainGrantActionDigest, isCaptainGrantAction } from "./captain-grant-action";
 
 const KNOWN_INPUTS: Record<string, true> = {
 	command: true, cwd: true, i: true, timeout: true, pty: true, async: true, notify: true, name: true, ready: true,
@@ -43,7 +44,8 @@ async function readCaptainGrantPolicy(path: string): Promise<CaptainGrantPolicy 
 export interface CaptainGrantInvocation {
 	argv: readonly string[];
 	env: Record<string, string | undefined>;
-	action: CaptainShellAction;
+	actionKind: CaptainGrantActionKind;
+	action: CaptainGrantAction;
 	spender: CaptainGrantSpender;
 	callId: string;
 	nonce: string;
@@ -97,7 +99,7 @@ export async function requestCaptainGrantProof(
 					if (await child.exited !== 0 || stopped || signal?.aborted) throw new Error("Captain grant helper failed");
 					return parseCaptainGrantJson(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
 				};
-				const digest = captainShellActionDigest(request.action);
+				const digest = captainGrantActionDigest(request.actionKind, request.action);
 				const discovery = await reply(["offer-status", "--action-sha256", digest], EMPTY_STDIN);
 				if (!discovery || typeof discovery !== "object" || Array.isArray(discovery)) return;
 				const status = discovery as Record<string, unknown>;
@@ -153,15 +155,32 @@ export async function spendCaptainGrant(
 	settings?: Settings,
 	signal?: AbortSignal,
 ): Promise<boolean> {
-	if (!settings || !sessionId || signal?.aborted || !params || typeof params !== "object") return false;
-	const selection = cfgToolsCaptainGrant.get(settings);
-	if (selection.enabled !== true || !isAbsolute(cwd)) return false;
+	if (!params || typeof params !== "object") return false;
 	const input = params as Record<string, unknown>;
-	if (typeof input.command !== "string" || input.cwd !== cwd) return false;
-	// Reject unknown execution semantics, shell state, expansion and every compound separator.
-	if (Object.keys(input).some(key => !Object.hasOwn(KNOWN_INPUTS, key))) return false;
-	const command = input.command;
-	if (!extractGrantApprovalShellSegment(command)) return false;
+	if (typeof input.command !== "string" || input.cwd !== cwd ||
+		Object.keys(input).some(key => !Object.hasOwn(KNOWN_INPUTS, key)) ||
+		!extractGrantApprovalShellSegment(input.command)) return false;
+	return verifyCaptainGrant("shell", { tool: "shell", command: input.command, cwd },
+		{ callId, sessionId, settings, signal });
+}
+
+export interface CaptainGrantContext {
+	callId: string;
+	sessionId: string;
+	settings?: Settings;
+	signal?: AbortSignal;
+}
+
+/** Shared verification; action kinds select schema, signed tier and lifetime, not caller identity. */
+export async function verifyCaptainGrant(
+	actionKind: CaptainGrantActionKind,
+	actionObject: CaptainGrantAction,
+	context: CaptainGrantContext,
+): Promise<boolean> {
+	const { callId, sessionId, settings, signal } = context;
+	if (!settings || !sessionId || signal?.aborted || !isCaptainGrantAction(actionKind, actionObject)) return false;
+	const selection = cfgToolsCaptainGrant.get(settings);
+	if (selection.enabled !== true) return false;
 	try {
 		return await withCaptainGrantDeadline(async grantSignal => {
 			const config = await readCaptainGrantPolicy(selection.file ?? DEFAULT_CAPTAIN_GRANT_POLICY);
@@ -178,7 +197,6 @@ export async function spendCaptainGrant(
 				trustedGrantFile(config.presencePolicy),
 			]);
 			if (!argv || !pins || !policy || grantSignal.aborted) return false;
-			const action = { command, cwd, tool: "shell" as const };
 			const nonce = randomBytes(32).toString("hex");
 			// No pane environment reaches Python: it cannot replace pins, policy, modules or the interpreter.
 			const env: Record<string, string> = {
@@ -191,10 +209,12 @@ export async function spendCaptainGrant(
 			};
 			if (config.auditHome) env.FM_HOME = config.auditHome;
 			const spender = currentCaptainGrantSpender(sessionId);
-			const spent = await requestCaptainGrantProof({ argv, env, action, spender, callId, nonce, pins }, grantSignal);
+			const spent = await requestCaptainGrantProof({
+				argv, env, actionKind, action: actionObject, spender, callId, nonce, pins,
+			}, grantSignal);
 			if (!spent || grantSignal.aborted) return false;
 			logger.info("Captain grant spent; UNVERIFIED requesting role/pane",
-				{ ...spent, at: new Date().toISOString(), sessionId, toolCallId: callId });
+				{ ...spent, actionKind, at: new Date().toISOString(), sessionId, toolCallId: callId });
 			return true;
 		}, signal) ?? false;
 	} catch {

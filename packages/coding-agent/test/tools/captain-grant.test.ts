@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { join, resolve } from "node:path";
 import { Settings } from "../../src/config/settings";
 import { currentCaptainGrantSpender, requestCaptainGrantProof, spendCaptainGrant } from "../../src/tools/captain-grant";
-import { type GrantPin, captainShellActionDigest } from "../../src/tools/captain-grant-proof";
+import type { GrantPin } from "../../src/tools/captain-grant-proof";
+import { captainGrantActionDigest } from "../../src/tools/captain-grant-action";
 import { extractGrantApprovalShellSegment } from "../../src/tools/shell-tokenize";
 
 const runtime = process.env.OMP_TEST_CAPTAIN_RUNTIME;
@@ -27,7 +28,7 @@ describe("captain grant native configuration", () => {
 			const start = performance.now();
 			const result = await requestCaptainGrantProof({
 				argv: body === null ? ["/tmp/missing-captain-grant-helper"] : [python, "-c", body],
-				env: { PATH: "/usr/bin:/bin" }, action: { tool: "shell", command: "echo valid", cwd: "/tmp" },
+				env: { PATH: "/usr/bin:/bin" }, actionKind: "shell", action: { tool: "shell", command: "echo valid", cwd: "/tmp" },
 				spender: currentCaptainGrantSpender("test-session"), callId: "test-call", nonce: "ab".repeat(32), pins: [],
 			});
 			expect(result).toBeUndefined();
@@ -66,7 +67,7 @@ describe.skipIf(!runtime)("captain grant TEST signer/native proof integration", 
 		for (const { action, action_sha256 } of data.vectors) {
 			if (action.tool !== "shell" || typeof action.command !== "string" || typeof action.cwd !== "string") continue;
 			shellVectors++;
-			expect(captainShellActionDigest({ tool: "shell", command: action.command, cwd: action.cwd })).toBe(action_sha256);
+			expect(captainGrantActionDigest("shell", { tool: "shell", command: action.command, cwd: action.cwd })).toBe(action_sha256);
 		}
 		expect(shellVectors).toBeGreaterThan(0);
 	});
@@ -108,7 +109,7 @@ describe.skipIf(!runtime)("captain grant TEST signer/native proof integration", 
 		const nonce = randomBytes(32).toString("hex");
 		return await requestCaptainGrantProof({
 			argv: [python, join(runtime!, "bin/captain-grant")], env: { ...process.env }, action,
-			spender: currentCaptainGrantSpender("spending-session"), callId: "test-call", nonce, pins,
+			actionKind: "shell", spender: currentCaptainGrantSpender("spending-session"), callId: "test-call", nonce, pins,
 		}) !== undefined;
 	}
 	it("keeps exact-action binding and permits any role environment to spend the UV grant once", async () => {

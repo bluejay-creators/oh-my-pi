@@ -207,6 +207,24 @@ delivery surface remain a separate missing UI dependency. Tests use fresh TEST k
 state; they never enable a production trust bypass or touch the installed signer. Set `OMP_TEST_CAPTAIN_RUNTIME`
 only for the test harness to point at the prerequisite checkout.
 
+### Typed action verification
+
+`verifyCaptainGrant(actionKind, actionObject, hostContext)` is the shared verifier. Root policy/pins, UV signatures,
+fresh omp nonce, the single atomic spend and audit recording are independent of the action kind.
+The bash hook is one caller: it supplies exact shell bytes and BashTool's pinned canonical cwd.
+
+| Kind | Canonical action | Maximum validity | Signed tier |
+| --- | --- | --- | --- |
+| `shell` | `{tool:"shell", command, cwd}` | 900 seconds | 1 or 2, always UV |
+| `browser.submit` | `{tool:"browser.submit", profile, url, form_digest, target:{selector, frame_path}}` | 600 seconds | 2, always UV |
+
+`browser.submit` is registered **only at the schema/core level**. There is no browser caller, no submit hook,
+and no browser execution enabled by this change. `profile` is a trust-class id; `url` is canonical origin plus path,
+without query, fragment or credentials; `form_digest` is lowercase SHA-256 of JCS of the field→value map as read back;
+and `frame_path` is an ordered selector array (empty for the top frame).
+The `tool` discriminator is included in the action digest, so shell and browser grants cannot satisfy one another.
+No runtime helper default changes: shell behavior and its 900-second limit are preserved.
+
 ### Unanswered approvals
 
 `tools.approvalTimeout` sets an interactive approval deadline in seconds. It defaults to `0` (no deadline); leaving it unset also preserves the unlimited wait. For unattended fleet panes:

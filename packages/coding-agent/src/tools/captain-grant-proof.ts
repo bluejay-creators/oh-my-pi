@@ -3,6 +3,10 @@ import { constants, type Stats } from "node:fs";
 import { access, lstat, open, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import {
+	type CaptainGrantAction, type CaptainGrantActionKind, CAPTAIN_GRANT_KIND_POLICY,
+	captainGrantHash as hash, captainGrantJcs as jcs, isCaptainGrantAction, isCaptainGrantUnicode as unicode,
+} from "./captain-grant-action";
 
 export interface GrantPin {
 	readonly kid: string;
@@ -25,12 +29,6 @@ export interface GrantPin {
 	};
 }
 
-export interface CaptainShellAction {
-	tool: "shell";
-	command: string;
-	cwd: string;
-}
-
 export interface CaptainGrantRequester {
 	readonly label: "UNVERIFIED";
 	readonly role: string;
@@ -47,12 +45,6 @@ export interface CaptainGrantSpender {
 export interface VerifiedCaptainGrantProof {
 	readonly receipt: { readonly grant_id: string; readonly card_id: string; readonly signer_seq: number };
 	readonly bundle: { readonly card_view: { readonly requester: CaptainGrantRequester } };
-}
-
-/** The same RFC 8785 action digest as fm_captain_action.action_sha256; no command normalization. */
-export function captainShellActionDigest(action: CaptainShellAction): string {
-	object(action, ["tool", "command", "cwd"]);
-	return hash(action);
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -73,56 +65,6 @@ function object(value: unknown, required: readonly string[], optional: readonly 
 	need(required.every(key => Object.hasOwn(result, key)));
 	need(Object.keys(result).every(key => required.includes(key) || optional.includes(key)));
 	return result;
-}
-
-function unicode(value: string): boolean {
-	for (let i = 0; i < value.length; i++) {
-		const c = value.charCodeAt(i);
-		if (c >= 0xd800 && c <= 0xdbff) {
-			const next = value.charCodeAt(++i);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-		} else if (c >= 0xdc00 && c <= 0xdfff) return false;
-	}
-	return true;
-}
-
-/** RFC 8785 key ordering is UTF-16, not Unicode code-point or locale ordering. */
-function jcs(value: unknown, depth = 0): string {
-	need(depth < 40);
-	if (value === null) return "null";
-	if (typeof value === "boolean") return value ? "true" : "false";
-	if (typeof value === "number") {
-		need(Number.isSafeInteger(value));
-		return JSON.stringify(value);
-	}
-	if (typeof value === "string") {
-		need(unicode(value));
-		return JSON.stringify(value);
-	}
-	need(value !== null && typeof value === "object");
-	need(Object.getOwnPropertySymbols(value).length === 0);
-	if (Array.isArray(value)) {
-		const descriptors = Object.getOwnPropertyDescriptors(value);
-		need(Object.keys(value).length === value.length && Object.getOwnPropertyNames(value).length === value.length + 1);
-		const items: string[] = [];
-		for (let i = 0; i < value.length; i++) {
-			const descriptor = descriptors[String(i)];
-			need(descriptor?.enumerable && Object.hasOwn(descriptor, "value"));
-			items.push(jcs(descriptor.value, depth + 1));
-		}
-		return `[${items.join(",")}]`;
-	}
-	need(Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
-	const descriptors = Object.getOwnPropertyDescriptors(value);
-	return `{${Object.keys(descriptors).sort().map(key => {
-		const descriptor = descriptors[key]!;
-		need(descriptor.enumerable && Object.hasOwn(descriptor, "value") && unicode(key));
-		return `${JSON.stringify(key)}:${jcs(descriptor.value, depth + 1)}`;
-	}).join(",")}}`;
-}
-
-function hash(value: unknown): string {
-	return createHash("sha256").update(jcs(value)).digest("hex");
 }
 
 /** JSON.parse alone loses duplicate keys, including in WebAuthn's signed clientDataJSON. */
@@ -443,7 +385,7 @@ export async function trustedGrantPins(pinsPath: string): Promise<readonly Grant
 export function verifyCaptainGrantProof(
 	result: unknown,
 	pins: readonly GrantPin[],
-	expected: { action: { tool: "shell"; command: string; cwd: string }; nonce: string; callId: string; now?: number },
+	expected: { actionKind: CaptainGrantActionKind; action: CaptainGrantAction; nonce: string; callId: string; now?: number },
 ): result is VerifiedCaptainGrantProof {
 	try {
 		// Also rejects accessors, non-JSON values, invalid Unicode and non-integer signed documents.
@@ -454,11 +396,9 @@ export function verifyCaptainGrantProof(
 		const now = expected.now ?? Date.now() / 1000;
 		need(Number.isFinite(now) && now >= 0 && CALL_ID.test(expected.callId) &&
 			/^[0-9a-f]{32,128}$/.test(expected.nonce));
-		const action = object(expected.action, ["tool", "command", "cwd"]);
-		need(action.tool === "shell" && typeof action.command === "string" && action.command.length > 0 &&
-			action.command.length <= 1 << 20 && !action.command.includes("\0") && unicode(action.command));
-		need(typeof action.cwd === "string" && action.cwd.length <= 4096 && action.cwd.startsWith("/") &&
-			!action.cwd.includes("\0") && (action.cwd === "/" || action.cwd.slice(1).split("/").every(p => p && p !== "." && p !== "..")));
+		need(isCaptainGrantAction(expected.actionKind, expected.action));
+		const action = expected.action;
+		const kindPolicy = CAPTAIN_GRANT_KIND_POLICY[expected.actionKind];
 		const actionHash = hash(action);
 		const intent = { action_sha256: actionHash, purpose: PURPOSE };
 		const requestHash = hash(intent);
@@ -493,7 +433,7 @@ export function verifyCaptainGrantProof(
 				unicode(requester.pane) && !/[\u0000-\u001f\u007f]/.test(requester.pane))));
 		const cardHash = hash(card);
 		const grant = object(item.grant, ["v", "grant_id", "nonce", "issued_to", "parent", "authorization_details", "limits", "presence", "kid", "tier"]);
-		need(grant.v === 2 && (grant.tier === 1 || grant.tier === 2) && grant.presence === "user-verified" &&
+		need(grant.v === 2 && (grant.tier === 1 || grant.tier === 2) && grant.tier >= kindPolicy.minTier && grant.presence === "user-verified" &&
 			grant.issued_to === `Agent::"${requester.role}"` && grant.kid === item.kid &&
 			typeof grant.grant_id === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(grant.grant_id) &&
 			typeof grant.nonce === "string" && /^[A-Za-z0-9_-]{22}$/.test(grant.nonce));
@@ -501,7 +441,7 @@ export function verifyCaptainGrantProof(
 		need(parent.card_id === card.card_id && parent.card_sha256 === cardHash);
 		const limits = object(grant.limits, ["nbf", "exp", "max_uses"]);
 		need(integer(limits.nbf) && integer(limits.exp) && limits.max_uses === 1 && limits.exp > limits.nbf &&
-			limits.exp - limits.nbf <= 900 && limits.nbf <= now && now < limits.exp);
+			limits.exp - limits.nbf <= kindPolicy.maxAgeSeconds && limits.nbf <= now && now < limits.exp);
 		need(Array.isArray(grant.authorization_details) && grant.authorization_details.length === 1);
 		const detail = object(grant.authorization_details[0], ["type", "actions", "locations", "identifier", "constraints"]);
 		need(typeof detail.type === "string" && /^[a-z0-9_-]{1,40}\.tool\.call$/.test(detail.type) && detail.identifier === `call/${actionHash}`);
@@ -514,7 +454,7 @@ export function verifyCaptainGrantProof(
 		if (host) need(detail.locations[0] === `host/${host}`);
 		const constraints = object(detail.constraints, ["intent", "retry"], ["gate", "cwd", "category", "call_id", "step_id"]);
 		need(jcs(constraints.intent) === jcs(intent) && (constraints.gate === undefined || constraints.gate === "none") &&
-			(constraints.cwd === undefined || constraints.cwd === action.cwd) &&
+			(constraints.cwd === undefined || (action.tool === "shell" && constraints.cwd === action.cwd)) &&
 			(constraints.call_id === undefined || constraints.call_id === expected.callId));
 		for (const name of ["category", "step_id"]) if (constraints[name] !== undefined) need(typeof constraints[name] === "string" && ID.test(constraints[name]));
 		const retry = object(constraints.retry, ["class", "max", "on"]);

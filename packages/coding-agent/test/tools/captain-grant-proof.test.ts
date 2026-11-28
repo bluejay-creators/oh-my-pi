@@ -13,6 +13,7 @@ import {
 	trustedGrantPins,
 	verifyCaptainGrantProof,
 } from "../../src/tools/captain-grant-proof";
+import { type CaptainGrantAction, captainBrowserFormDigest } from "../../src/tools/captain-grant-action";
 
 // All signing keys are ephemeral TEST keys. No runtime signer, credential, env override or trust bypass is used.
 const NOW = 1_900_000_000;
@@ -38,6 +39,19 @@ interface AssertionOptions {
 }
 
 function fixture(passkey = false) {
+	return signedFixture({ tool: "shell", command: "git push origin review", cwd: "/srv/review" }, passkey);
+}
+
+function browserFixture() {
+	return signedFixture({
+		tool: "browser.submit", profile: "work",
+		url: "https://captain.example.com/confirm",
+		form_digest: captainBrowserFormDigest({ confirm: "yes", amount: "12" }),
+		target: { selector: "button[type=submit]", frame_path: ["iframe#checkout"] },
+	});
+}
+
+function signedFixture<A extends CaptainGrantAction>(action: A, passkey = false) {
 	const TEST_APPROVAL = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 	const TEST_SIGNER = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 	const approvalDer = TEST_APPROVAL.publicKey.export({ format: "der", type: "spki" });
@@ -58,7 +72,7 @@ function fixture(passkey = false) {
 		kid: signerKid, alg: "ES256", presence: "none", public_key_spki_b64: signerDer.toString("base64"), not_before: iso(NOW - 3600),
 	}];
 	const expected = {
-		action: { tool: "shell" as const, command: "git push origin review", cwd: "/srv/review" },
+		actionKind: action.tool, action,
 		nonce: "ab".repeat(32), callId: "tool-123", now: NOW,
 	};
 	const actionHash = digest(expected.action);
@@ -73,13 +87,14 @@ function fixture(passkey = false) {
 		parent: { card_id: card.card_id, card_sha256: digest(card) },
 		authorization_details: [{
 			type: "omp.tool.call", actions: ["run"], locations: [`host/${hostname().split(".")[0]}`], identifier: `call/${actionHash}`,
-			constraints: { intent, retry: { class: "side_effecting", max: 0, on: [] as string[] }, cwd: expected.action.cwd, call_id: expected.callId },
+			constraints: { intent, retry: { class: "side_effecting", max: 0, on: [] as string[] },
+				...(action.tool === "shell" ? { cwd: action.cwd } : {}), call_id: expected.callId },
 		}],
-		limits: { nbf: NOW - 5, exp: NOW + 895, max_uses: 1 }, presence: "user-verified", kid: approvalKid, tier: 2,
+		limits: { nbf: NOW - 5, exp: NOW + (action.tool === "shell" ? 895 : 595), max_uses: 1 }, presence: "user-verified", kid: approvalKid, tier: 2,
 	};
 	const envelope = {
 		kind: "jarvis.grant.sign/v1", grant_sha256: digest(grant), card_id: card.card_id, card_sha256: digest(card),
-		offered_at: NOW - 5, offer_exp: NOW + 895, ts: (NOW - 1) * 1000 + 500,
+		offered_at: NOW - 5, offer_exp: grant.limits.exp, ts: (NOW - 1) * 1000 + 500,
 		capture: { surface: passkey ? "jarvis-web-passkey" : "TEST-phone", answer: "Allow", free_text: null },
 	};
 	const bundle: {
@@ -116,6 +131,41 @@ function fixture(passkey = false) {
 }
 
 describe("verifyCaptainGrantProof", () => {
+	it("cannot confuse shell and browser.submit grants in either direction", () => {
+		const shell = fixture();
+		const browser = browserFixture();
+		expect(verifyCaptainGrantProof(shell.result, shell.pins, shell.expected)).toBe(true);
+		expect(verifyCaptainGrantProof(browser.result, browser.pins, browser.expected)).toBe(true);
+		expect(verifyCaptainGrantProof(shell.result, shell.pins, {
+			...shell.expected, actionKind: "browser.submit", action: browser.expected.action,
+		})).toBe(false);
+		expect(verifyCaptainGrantProof(browser.result, browser.pins, {
+			...browser.expected, actionKind: "shell", action: shell.expected.action,
+		})).toBe(false);
+		expect(verifyCaptainGrantProof(shell.result, shell.pins, { ...shell.expected, actionKind: "browser.submit" })).toBe(false);
+		expect(verifyCaptainGrantProof(browser.result, browser.pins, { ...browser.expected, actionKind: "shell" })).toBe(false);
+	});
+
+	it("accepts the per-kind 900/600-second limits and refuses a signed extra second", () => {
+		for (const f of [fixture(), browserFixture()]) {
+			expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(true);
+			f.result.bundle.grant.limits.exp++;
+			f.resign();
+			expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(false);
+		}
+	});
+
+	it("preserves UV shell tier-one behavior while browser.submit requires tier two", () => {
+		const shell = fixture();
+		shell.result.bundle.grant.tier = 1;
+		shell.resign();
+		expect(verifyCaptainGrantProof(shell.result, shell.pins, shell.expected)).toBe(true);
+		const browser = browserFixture();
+		browser.result.bundle.grant.tier = 1;
+		browser.resign();
+		expect(verifyCaptainGrantProof(browser.result, browser.pins, browser.expected)).toBe(false);
+	});
+
 	it("accepts an independently signed phone grant and one exactly bound live spend", () => {
 		const f = fixture();
 		expect(verifyCaptainGrantProof(f.result, f.pins, f.expected)).toBe(true);
