@@ -8,8 +8,9 @@
 
 ### Added
 
-- An opt-in global `bash.cmdcheck` front layer runs `agent-cmdcheck` without a shell. Only `read` and `quoted-data` allows bypass prompts, operator denies still win, and unavailable/deferred checks preserve existing approval behavior. Configure absolute `path` and `policy`, `enabled: true`, and optional `timeoutMs` (default and maximum 1000).
-- The checker receives configured/process `PATH` as a `snapshot`, not a persistent-shell environment guarantee. It must defer for untrusted preceding PATH entries or ancestor `.envrc`/`.env`; an earlier deliberate persistent-shell PATH export remains outside that synchronous snapshot.
+- An opt-in global `bash.cmdcheck` front layer runs `agent-cmdcheck` without a shell. Only `read` and `quoted-data` allows bypass prompts, operator denies still win, and unavailable/deferred checks preserve existing approval behavior. Configure immutable, root-owned `/nix/store` `path` and `policy` files, `enabled: true`, and optional `timeoutMs` (default and maximum 1000); writable directory chains and mutable/home paths are refused.
+- Checker protocol v1 binds every parsed executable leaf to its canonical trusted path and uses a physical cwd. Admission and execution share cd hoisting, heredoc repair and worktree rewriting; loss of a checker allow re-enters normal final-command approval, including the existing dialog timeout.
+- A real persistent-shell refresh caches PATH and shell definitions for that session/directory; before a refresh the checker receives configured/process PATH marked `snapshot`. Unresolved, shadowed, builtin, function/alias or ambiguous executables defer. A shell export made after the last refresh is not visible until the next refresh; snapshot classification must also defer for ancestor `.envrc`/`.env` and untrusted preceding PATH entries.
 - Dictation now works with xAI speech-to-text models such as `xai-oauth/grok-voice-transcribe-2.0` ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
