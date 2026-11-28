@@ -3,10 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
+import { shellBuiltins } from "@oh-my-pi/pi-natives";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from ".";
 import { resolveImmutableCmdcheckFile } from "./bash-cmdcheck-trust";
-import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
+import { resolveBashCmdcheckExecutable } from "./bash-cmdcheck-dispatch";
 import { extractApprovalShellSegments } from "./shell-tokenize";
 
 export interface CmdcheckEnvironment {
@@ -14,6 +15,7 @@ export interface CmdcheckEnvironment {
 	source: "shell" | "snapshot";
 	script?: string;
 	env: Record<string, string>;
+	builtins: readonly string[];
 }
 
 const shellEnvironments = new WeakMap<ToolSession, { sessionId: string | undefined; cwd: string; environment: CmdcheckEnvironment }>();
@@ -39,22 +41,19 @@ export function recordBashCmdcheckEnvironment(session: ToolSession, cwd: string,
 		return;
 	}
 	shellEnvironments.set(session, { sessionId: identity.sessionId, cwd: fs.realpathSync(cwd),
-		environment: { path: env.PATH, source: "shell", script, env: checkerEnvironment(env) } });
+		environment: { path: env.PATH, source: "shell", script, env: checkerEnvironment(env),
+			builtins: shellBuiltins(session.settings.getShellConfig().env) } });
 }
 
 export function getBashCmdcheckEnvironment(session: ToolSession, cwd: string): CmdcheckEnvironment {
 	const cached = shellEnvironments.get(session);
 	if (cached && cached.sessionId === (session.getSessionId?.() ?? undefined) && cached.cwd === cwd) return cached.environment;
-	return { path: session.settings.getShellConfig().env?.PATH ?? process.env.PATH, source: "snapshot",
-		env: checkerEnvironment(process.env) };
+	const shell = session.settings.getShellConfig();
+	return { path: shell.env?.PATH ?? process.env.PATH, source: "snapshot",
+		env: checkerEnvironment(process.env), builtins: shellBuiltins(shell.env) };
 }
 
 const CMD_CHECK_CLASSES = ["read", "quoted-data", "unknown", "policy"];
-const SHELL_BUILTINS = ["alias", "bg", "bind", "break", "builtin", "cd", "command", "compgen", "complete",
-	"continue", "declare", "dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc",
-	"fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "mapfile", "popd", "printf",
-	"pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift", "shopt", "source", "test", "times",
-	"trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait", ".", ":"];
 
 export interface CmdcheckResult {
 	verdict: "allow" | "defer" | "deny";
@@ -88,21 +87,17 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 		const executables: Array<{ argv: string[]; resolvedExecutable: string }> = [];
 		for (const segment of segments) {
 			const argv = segment.argv;
-			const program = argv?.[0];
-			if (!argv?.length || !program || segment.unknownArgv?.length || segment.shellStateUnknown ||
-				segment.cwdUnknown || segment.cwdUnknownAfter || (!path.isAbsolute(program) &&
-					(environment.path === undefined || SHELL_BUILTINS.includes(program))) ||
-				(environment.script && !path.isAbsolute(program) &&
-					new RegExp(`^(?:${program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\s*\\(\\)|alias ${program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}=)`, "mu").test(environment.script))) {
+			if (!argv?.length || segment.unknownArgv?.length || segment.shellStateUnknown ||
+				segment.cwdUnknown || segment.cwdUnknownAfter) {
 				commandClass = "unresolved";
 				return undefined;
 			}
-			const selected = resolveTrustedApprovalExecutable(program, environment.path, cwd);
+			const selected = resolveBashCmdcheckExecutable(argv, cwd, environment.path, environment.builtins, environment.script);
 			if (!selected) {
 				commandClass = "unresolved";
 				return undefined;
 			}
-			executables.push({ argv: [...argv], resolvedExecutable: fs.realpathSync(selected) });
+			executables.push({ argv: [...argv], resolvedExecutable: selected });
 		}
 		const timeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
 			? Math.max(1, Math.min(1000, Math.floor(timeoutMs))) : 1000;
@@ -147,7 +142,9 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 				Object.keys(segment).some(key => !["argv", "kind", "resolvedExecutable"].includes(key)) ||
 				!Array.isArray(segment.argv) || !segment.argv.length || segment.argv.some((arg: unknown) => typeof arg !== "string") ||
 				!["read", "data", "unknown"].includes(segment.kind) || typeof segment.resolvedExecutable !== "string" ||
-				(value.verdict === "allow" && !path.isAbsolute(segment.resolvedExecutable)))) {
+				(value.verdict === "allow" && !path.isAbsolute(segment.resolvedExecutable) &&
+					(!/^[A-Za-z][A-Za-z0-9._-]*$/u.test(segment.argv[0]) ||
+						segment.resolvedExecutable !== `omp-builtin:${segment.argv[0]}`)))) {
 			commandClass = "malformed";
 			return undefined;
 		}

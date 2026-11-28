@@ -122,7 +122,7 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 
 	it("keeps denies in compound units and ordinary env wrappers", () => {
 		for (const compound of [false, true]) {
-			for (const command of ["env LANG=C /usr/bin/printf example", "/bin/echo first; /usr/bin/printf example"]) {
+			for (const command of ["/usr/bin/env LANG=C /usr/bin/printf example", "/bin/echo first; /usr/bin/printf example"]) {
 				const bash = subject({}, { "bash.allowCompoundCommands": compound,
 					"bash.patterns": [{ match: "*", approval: "allow" }, { match: "/usr/bin/printf *", approval: "deny" }] });
 				expect(bash.approval({ command })).toEqual({ tier: "exec", override: true,
@@ -233,12 +233,12 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(calls().every(call => call.argv[2] === physical)).toBe(true);
 	});
 
-	it("binds bare executable leaves to canonical absolute files", () => {
+	it("binds bare in-process leaves to builtin identities rather than PATH", () => {
 		const bash = subject();
 		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" });
-		bash.approval({ command: "ls -l" });
+		bash.approval({ command: "ls" });
 		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", "/usr/bin:/bin", "--path-source", "shell"]);
-		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["ls", "-l"], resolvedExecutable: fs.realpathSync("/bin/ls") }]);
+		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["ls"], resolvedExecutable: "omp-builtin:ls" }]);
 	});
 
 	it("passes exactly the seeded Git environment with seed provenance", () => {
@@ -314,16 +314,16 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(getBashCmdcheckEnvironment(lastSession, dir).source).toBe("snapshot");
 	});
 
-	it("defers unresolved, shadowed, builtin, shell function and alias executables without invoking the checker", () => {
+	it("defers unresolved, shadowed, unaudited builtin, shell function and alias executables without invoking the checker", () => {
 		const bash = subject();
-		fs.writeFileSync(path.join(dir, "ls"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		fs.writeFileSync(path.join(dir, "git"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: `${dir}:/usr/bin:/bin` });
-		bash.approval({ command: "ls" });
+		bash.approval({ command: "git status" });
 		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, "ls ()\n{\n false;\n}\n");
 		bash.approval({ command: "ls" });
 		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, "alias ls='false'\n");
 		bash.approval({ command: "ls" });
-		bash.approval({ command: "printf example" });
+		bash.approval({ command: "printf -v variable %s example" });
 		bash.approval({ command: "missing-approval-executable" });
 		bash.approval({ command: "./ls" });
 		bash.approval({ command: "$PROGRAM example" });
@@ -397,4 +397,44 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 			} finally { checker.mockRestore(); }
 		});
 	}
+
+	for (const [command, argv, commandClass] of [
+		["echo hello", ["echo", "hello"], "quoted-data"],
+		["pwd", ["pwd"], "read"],
+		["printf '%s' hello", ["printf", "%s", "hello"], "quoted-data"],
+		["cat file", ["cat", "file"], "read"],
+		["ls", ["ls"], "read"],
+		["head file", ["head", "file"], "read"],
+		["wc file", ["wc", "file"], "read"],
+	] as const) {
+		it(`transports and validates the exact native identity for ${command}`, () => {
+			setBehavior({ output: response("allow", commandClass) });
+			expect(subject().approval({ command })).toEqual({ tier: "write", policy: "allow" });
+			expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: [...argv], resolvedExecutable: `omp-builtin:${argv[0]}` }]);
+		});
+	}
+
+	it("rejects builtin markers that do not name the exact bare dispatched leaf", () => {
+		for (const [command, argv, identity] of [
+			["echo hello", ["echo", "hello"], "omp-builtin:pwd"],
+			["/usr/bin/printf example", ["/usr/bin/printf", "example"], "omp-builtin:printf"],
+			["/usr/bin/printf example", ["/usr/bin/printf", "example"], "omp-builtin:/usr/bin/printf"],
+		] as const) {
+			setBehavior({ output: { ...response(), segments: [{ argv, kind: "read", resolvedExecutable: identity }] } });
+			expect(subject().approval({ command })).toEqual(subject({ enabled: false }).approval({ command }));
+		}
+	});
+
+	it("keeps services, PTY and ACP terminal backends on today's verdict without executing the checker", () => {
+		for (const input of [{ command: "cat file", name: "service" }, { command: "cat file", pty: true }]) {
+			const actual = subject().approval(input);
+			expect(actual).toEqual(subject({ enabled: false }).approval(input));
+		}
+		const bridged = subject();
+		Object.assign(lastSession, { getClientBridge: () => ({ capabilities: { terminal: true } }) });
+		expect(bridged.approval({ command: "cat file" })).toEqual(subject({ enabled: false }).approval({ command: "cat file" }));
+		expect(calls()).toEqual([]);
+		expect(bridged.approval({ command: "cat file", async: true })).toEqual({ tier: "write", policy: "allow" });
+		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["cat", "file"], resolvedExecutable: "omp-builtin:cat" }]);
+	});
 });

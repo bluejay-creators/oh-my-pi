@@ -1,0 +1,102 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { shellBuiltins } from "@oh-my-pi/pi-natives";
+import { resolveBashCmdcheckExecutable } from "../../src/tools/bash-cmdcheck-dispatch";
+
+const enabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "0", PI_DISABLE_UUTILS_DESTRUCTIVE: "0",
+	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0" });
+const searchPath = "/usr/bin:/bin";
+
+describe("command checker native dispatch identity", () => {
+	for (const argv of [["echo", "hello"], ["pwd"], ["printf", "%s", "hello"], ["cat", "file"],
+		["ls"], ["head", "file"], ["wc", "file"]]) {
+		it(`binds ${argv.join(" ")} to the in-process implementation without PATH`, () => {
+			expect(resolveBashCmdcheckExecutable(argv, "/", undefined, enabled)).toBe(`omp-builtin:${argv[0]}`);
+		});
+	}
+
+
+	for (const [name, flags] of [
+		["cat", ["-A", "-b", "-e", "-E", "-n", "-s", "-t", "-T", "-u", "-v", "--show-all", "--number-nonblank",
+			"--show-ends", "--number", "--squeeze-blank", "--show-tabs", "--show-nonprinting", "-Abenstv"]],
+		["ls", ["-l", "-a", "-A", "-h", "-1", "-t", "-S", "-r", "-d", "-F", "--long", "--all", "--almost-all",
+			"--human-readable", "--reverse", "--directory", "--classify", "-laAh1tSrdF"]],
+		["head", ["-q", "-v", "-z", "--quiet", "--silent", "--verbose", "--zero-terminated", "-qvz"]],
+		["wc", ["-c", "-m", "-l", "-L", "-w", "--bytes", "--chars", "--lines", "--max-line-length", "--words", "-cmlLw"]],
+	] as const) {
+		it(`matches the audited ${name} flag table and literal -- delimiter`, () => {
+			for (const flag of flags) {
+				expect(resolveBashCmdcheckExecutable([name, flag, "file"], "/", undefined, enabled)).toBe(`omp-builtin:${name}`);
+			}
+			expect(resolveBashCmdcheckExecutable([name, "--", "--literal-path"], "/", undefined, enabled)).toBe(`omp-builtin:${name}`);
+			expect(resolveBashCmdcheckExecutable([name, "-"], "/", undefined, enabled)).toBe(`omp-builtin:${name}`);
+		});
+	}
+
+	it("matches exactly head's unsigned decimal uint64 value forms", () => {
+		for (const args of [["-n", "0"], ["-c", "10"], ["--lines", "18446744073709551615"],
+			["--bytes", "0000000000000000000000000001"], ["-n10"], ["-qc10"], ["--lines=10"], ["--bytes=0"]]) {
+			expect(resolveBashCmdcheckExecutable(["head", ...args, "file"], "/", undefined, enabled)).toBe("omp-builtin:head");
+		}
+		for (const args of [["-n"], ["-c", "-1"], ["--lines", "18446744073709551616"], ["--bytes=1K"],
+			["-n+1"], ["--lines="], ["--bytes", "1.5"], ["-n10z"]]) {
+			expect(resolveBashCmdcheckExecutable(["head", ...args], "/", searchPath, enabled)).toBeUndefined();
+		}
+	});
+
+	it("matches literal intrinsic echo, pwd and printf forms without external flag assumptions", () => {
+		for (const argv of [["echo"], ["echo", "-neE", "-n", "payload", "--", "-x"], ["pwd", "-LP", "-L", "--"],
+			["printf", "--", "-literal"], ["printf", "%s %% \\a\\b\\e\\f\\n\\r\\t\\v\\\\", "payload"]]) {
+			expect(resolveBashCmdcheckExecutable(argv, "/", undefined, enabled)).toBe(`omp-builtin:${argv[0]}`);
+		}
+		for (const argv of [["echo", "--"], ["echo", "-"], ["echo", "-x", "payload"], ["pwd", "file"],
+			["pwd", "--", "-P"], ["printf"], ["printf", "-v", "var", "%s", "value"], ["printf", "%d", "1"],
+			["printf", "%n"], ["printf", "%02s"], ["printf", "\\x41"], ["printf", "\\101"], ["printf", "\\u0041"],
+			["printf", "\\"]]) {
+			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
+		}
+	});
+
+	it("never assumes unaudited external GNU options are builtin options", () => {
+		for (const argv of [["ls", "-R"], ["ls", "-L"], ["ls", "-H"], ["ls", "--color=always"],
+			["ls", "--hyperlink"], ["ls", "--classify=always"], ["wc", "--files0-from", "list"],
+			["cat", "--help"], ["head", "--version"]]) {
+			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
+		}
+	});
+	it("bypasses builtin dispatch for absolute executable paths", () => {
+		expect(resolveBashCmdcheckExecutable(["/bin/cat", "file"], "/", searchPath, enabled)).toBe(fs.realpathSync("/bin/cat"));
+	});
+
+	it("honors native utility gates instead of claiming a disabled builtin", () => {
+		const disabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "1" });
+		expect(disabled).not.toContain("cat");
+		expect(resolveBashCmdcheckExecutable(["cat", "file"], "/", searchPath, disabled)).toBe(fs.realpathSync("/bin/cat"));
+	});
+
+	it("matches time's proven unsupported-option fallback to PATH", () => {
+		expect(resolveBashCmdcheckExecutable(["time", "-o", "out", "/usr/bin/printf", "example"], "/", searchPath, enabled))
+			.toBe(fs.realpathSync("/usr/bin/time"));
+		expect(resolveBashCmdcheckExecutable(["time", "-p", "/usr/bin/printf", "example"], "/", searchPath, enabled)).toBeUndefined();
+	});
+
+	it("defers function and alias shadows before intrinsics or utilities", () => {
+		for (const name of ["cat", "echo", "git"]) {
+			for (const script of [`${name} ()\n{\n false;\n}\n`, `alias ${name}='false'\n`]) {
+				expect(resolveBashCmdcheckExecutable([name, "file"], "/", searchPath, enabled, script)).toBeUndefined();
+			}
+		}
+	});
+
+	it("honors a captured disabled intrinsic", () => {
+		expect(resolveBashCmdcheckExecutable(["echo", "hello"], "/", searchPath, enabled, "enable -n echo\n"))
+			.toBe(fs.realpathSync("/bin/echo"));
+	});
+
+	it("defers unsupported or unaudited builtin argv rather than inventing a PATH identity", () => {
+		for (const argv of [["cat", "--unrecognized"], ["head", "--unrecognized"], ["grep", "pattern", "file"],
+			["rg", "pattern", "file"], ["printf", "-v", "variable", "%s", "value"], ["eval", "false"], ["env", "git", "status"]]) {
+			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
+		}
+	});
+});

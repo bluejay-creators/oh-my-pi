@@ -1956,12 +1956,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let checkedCwd = base;
 		const checkerStarted = performance.now();
 		try {
-			const prepared = this.#prepareCommand(command, input.cwd);
-			const physicalCwd = fs.realpathSync(resolveCommandCwd(prepared.cwd, this.session.cwd, prepared.hoistedShellCwd));
-			checkedCommand = prepared.command;
-			checkedCwd = physicalCwd;
-			checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd,
-				getBashCmdcheckEnvironment(this.session, physicalCwd));
+			const nativeBackground = input.async === true || (blankToUndefined(input.notify) !== undefined && name === undefined);
+			const nonEmbedded = name !== undefined || input.pty === true ||
+				(this.session.getClientBridge?.()?.capabilities.terminal === true && !nativeBackground);
+			if (nonEmbedded) {
+				logger.debug("bash.cmdcheck", { verdict: "defer", class: "non-embedded-backend", latencyMs: performance.now() - checkerStarted });
+			} else {
+				const prepared = this.#prepareCommand(command, input.cwd);
+				const physicalCwd = fs.realpathSync(resolveCommandCwd(prepared.cwd, this.session.cwd, prepared.hoistedShellCwd));
+				checkedCommand = prepared.command;
+				checkedCwd = physicalCwd;
+				checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd,
+					getBashCmdcheckEnvironment(this.session, physicalCwd));
+			}
 		} catch {
 			// Virtual/missing/unresolvable directories cannot acquire checker authorization.
 			logger.debug("bash.cmdcheck", { verdict: "defer", class: "unresolved", latencyMs: performance.now() - checkerStarted });
@@ -2304,7 +2311,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const quote = (file: string): string => `'${file.replaceAll("'", `'\\''`)}'`;
 		try {
 			const sessionKey = sessionId ?? "";
-			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quote(scriptPath)} 2>/dev/null`;
+			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; enable -p; enable -np; } > ${quote(scriptPath)} 2>/dev/null`;
 			const result = await executeBash(dump, {
 				cwd,
 				// The same shell options as the session's calls, so the copy is of that session's shell.
@@ -3078,7 +3085,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
-		const finalInput = { command, cwd: commandCwd };
+		const finalInput = { command, cwd: commandCwd, name: rawName, pty, async: rawAsync, notify: rawNotify };
 		const approval = this.approval(finalInput, ctx);
 		const checkerStillAllows = this.#checkerAdmissions.delete(JSON.stringify([command, commandCwd]));
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
