@@ -38,6 +38,7 @@ import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-roles";
 import { loadCapability } from "../discovery";
+import type { BashProjectException, TrustedBashProjectExceptions } from "../exec/settings";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction-methods";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -137,6 +138,8 @@ type MainYamlReadResult = {
 type ProjectSettingsReadResult = {
 	settings: RawSettings;
 	fileSettings: RawSettings;
+	/** Canonical directory whose own native config supplied `fileSettings`. */
+	fileDirectory: string | undefined;
 	shellPathSource: string | undefined;
 	/** Discovered project files to invalidate and watch, including filtered or temporarily missing sources. */
 	sourcePaths: string[];
@@ -152,6 +155,7 @@ type ProjectSettingsDiscovery = {
 	items: SettingsCapabilityItem[];
 	nativeModelRoles: unknown;
 	fileSettings: RawSettings;
+	fileDirectory: string | undefined;
 	warningsSeen: Set<string>;
 };
 
@@ -341,6 +345,8 @@ export interface SettingsMirrorState {
 	readonly derived: boolean;
 	readonly projectShellPathSource: string | undefined;
 	readonly overlayShellPathSource: string | undefined;
+	/** Main-thread validated authority; mirrors do not rediscover files or trust merged layers. */
+	readonly bashProjectExceptions?: TrustedBashProjectExceptions;
 }
 
 /** A write made on a worker mirror, replayed on its main-thread instance; settings travel by id. */
@@ -441,6 +447,15 @@ function normalizePathPrefix(prefix: string): string {
 
 function pathMatchesPrefix(cwd: string, prefix: string): boolean {
 	return pathIsWithinLexical(normalizePathPrefix(prefix), path.resolve(cwd));
+}
+
+/** Fail closed when a project or globally listed trust path cannot be canonicalized. */
+function canonicalProjectDirectory(directory: string): string | undefined {
+	try {
+		return fs.realpathSync(directory);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -754,6 +769,16 @@ export class Settings {
 	#project: RawSettings = {};
 	/** Last successfully loaded native .omp/config.yml contents. */
 	#projectFileSettings: RawSettings = {};
+	#projectFileDirectory: string | undefined;
+	/** Immutable startup scope: moving a session never acquires another project's trust. */
+	#startupCwd: string;
+	#startupProjectDirectory: string | undefined;
+	#bashProjectExceptionsCache:
+		| { revision: number; value: TrustedBashProjectExceptions | undefined }
+		| undefined;
+	#mirrorBashProjectExceptions: TrustedBashProjectExceptions | undefined;
+	/** Last-good general settings never retain approval authority after a failed source reload. */
+	#bashProjectExceptionReadFailed = false;
 	/** Logical config paths whose malformed targets were moved aside. */
 	#quarantinedYamlTargets = new Map<string, string>();
 	/** Extra config.yml-style overlays passed by CLI */
@@ -852,6 +877,8 @@ export class Settings {
 	 */
 	private constructor(options: SettingsOptions = {}, { projection = false }: { projection?: boolean } = {}) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
+		this.#startupCwd = path.resolve(this.#cwd);
+		if (!options.inMemory) this.#startupProjectDirectory = canonicalProjectDirectory(this.#startupCwd);
 		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
 		this.#configPath = options.inMemory ? null : path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
 		const configFiles = process.env.PI_CONFIG_FILES?.split(path.delimiter).filter(Boolean) ?? [];
@@ -971,6 +998,88 @@ export class Settings {
 	#operatorLayers(): RawSettings {
 		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} });
 		return this.#parent ? this.#deepMerge(this.#parent.#operatorLayers(), own) : own;
+	}
+
+	/**
+	 * Project approval authority is narrower than model grant authority: only the real global
+	 * layer may trust a directory/kind or choose the ledger. Opt-ins come from that startup
+	 * directory's own native config, not inherited providers, overlays, or runtime overrides.
+	 * Cached per revision; approvals do not reread config files or canonicalize paths repeatedly.
+	 */
+	getBashProjectExceptions(): TrustedBashProjectExceptions | undefined {
+		if (this.#parent) {
+			return path.resolve(this.#cwd) === path.resolve(this.#parent.#cwd)
+				? this.#parent.getBashProjectExceptions()
+				: undefined;
+		}
+		if (this.#mirror) return this.#mirrorBashProjectExceptions;
+		if (this.#bashProjectExceptionReadFailed) return undefined;
+		if (this.#bashProjectExceptionsCache?.revision === this.#revision) {
+			return this.#bashProjectExceptionsCache.value;
+		}
+		const value = this.#resolveBashProjectExceptions();
+		this.#bashProjectExceptionsCache = { revision: this.#revision, value };
+		return value;
+	}
+
+	#resolveBashProjectExceptions(): TrustedBashProjectExceptions | undefined {
+		const projectDirectory = this.#startupProjectDirectory;
+		if (
+			!projectDirectory ||
+			path.resolve(this.#cwd) !== this.#startupCwd ||
+			this.#projectFileDirectory !== projectDirectory
+		) {
+			return undefined;
+		}
+		const trusted = getByPath(this.#global, ["bash", "trustedProjectExceptions"]);
+		const ledgerPath = getByPath(this.#global, ["bash", "projectExceptionLedgerPath"]);
+		const rawRules = getByPath(this.#projectFileSettings, ["bash", "projectExceptions"]);
+		if (
+			!Array.isArray(trusted) ||
+			typeof ledgerPath !== "string" ||
+			!path.isAbsolute(ledgerPath) ||
+			ledgerPath.includes("\0") ||
+			!Array.isArray(rawRules) ||
+			rawRules.length === 0
+		) {
+			return undefined;
+		}
+		let permittedKinds: readonly unknown[] | undefined;
+		for (const entry of trusted) {
+			if (
+				!isRecord(entry) ||
+				typeof entry.path !== "string" ||
+				!path.isAbsolute(entry.path) ||
+				entry.path.includes("\0") ||
+				!Array.isArray(entry.kinds) ||
+				entry.kinds.length === 0 ||
+				entry.kinds.some(kind => kind !== "literal" && kind !== "personal-pinned-pr")
+			) {
+				return undefined;
+			}
+			if (canonicalProjectDirectory(entry.path) !== projectDirectory) continue;
+			if (permittedKinds) return undefined;
+			permittedKinds = entry.kinds;
+		}
+		if (!permittedKinds) return undefined;
+		const rules: BashProjectException[] = [];
+		for (const rule of rawRules) {
+			if (!isRecord(rule) || !permittedKinds.includes(rule.kind)) return undefined;
+			if (rule.kind === "personal-pinned-pr" && Object.keys(rule).length === 1) {
+				rules.push(Object.freeze({ kind: "personal-pinned-pr" }));
+			} else if (
+				rule.kind === "literal" &&
+				Object.keys(rule).length === 2 &&
+				typeof rule.command === "string" &&
+				rule.command.trim().length > 0 &&
+				!/[*?[\]\0\r\n]/.test(rule.command)
+			) {
+				rules.push(Object.freeze({ kind: "literal", command: rule.command }));
+			} else {
+				return undefined;
+			}
+		}
+		return Object.freeze({ projectDirectory, ledgerPath: path.normalize(ledgerPath), rules: Object.freeze(rules) });
 	}
 
 	/**
@@ -1116,6 +1225,7 @@ export class Settings {
 			derived: this.#derived,
 			projectShellPathSource: this.#projectShellPathSource,
 			overlayShellPathSource: this.#overlayShellPathSource,
+			bashProjectExceptions: this.getBashProjectExceptions(),
 		};
 	}
 
@@ -1141,6 +1251,13 @@ export class Settings {
 		this.#derived = state.derived;
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
+		this.#mirrorBashProjectExceptions = state.bashProjectExceptions
+			? Object.freeze({
+					projectDirectory: state.bashProjectExceptions.projectDirectory,
+					ledgerPath: state.bashProjectExceptions.ledgerPath,
+					rules: Object.freeze(state.bashProjectExceptions.rules.map(rule => Object.freeze({ ...rule }))),
+				})
+			: undefined;
 		this.#rebuildMerged();
 		if (previous) this.#fireChangesSince(previous);
 	}
@@ -1584,6 +1701,9 @@ export class Settings {
 			if (!this.#persist) cloned.#projectShellPathSource = this.#projectShellPathSource;
 			cloned.#configFiles = [...this.#configFiles];
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
+			cloned.#startupCwd = this.#startupCwd;
+			cloned.#startupProjectDirectory = this.#startupProjectDirectory;
+			cloned.#bashProjectExceptionReadFailed = this.#bashProjectExceptionReadFailed;
 		}
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
@@ -1663,6 +1783,10 @@ export class Settings {
 				this.#readConfigOverlays(false),
 			]);
 			if (mutationGeneration !== this.#persistedMutationGeneration) continue;
+			if (globalResult.status === "rejected" || projectResult.status === "rejected") {
+				this.#bashProjectExceptionReadFailed = true;
+				this.#rebuildMerged();
+			}
 			for (const result of [globalResult, projectResult, overlayResult]) {
 				if (result.status === "fulfilled") continue;
 				if (!keepLastGood) throw result.reason;
@@ -1736,6 +1860,9 @@ export class Settings {
 			this.#configOverlay = layers.configOverlay;
 			this.#overrides = layers.overrides;
 			for (const setting of settled) this.#softPins.delete(setting);
+			if (globalResult.status === "fulfilled" && projectResult.status === "fulfilled") {
+				this.#bashProjectExceptionReadFailed = false;
+			}
 			this.#rebuildMerged();
 			this.#fireChangesSince(previous);
 			return;
@@ -2825,6 +2952,7 @@ export class Settings {
 			items: projectItems,
 			nativeModelRoles: getByPath(nativeProject, ["modelRoles"]),
 			fileSettings: structuredClone(nativeProject),
+			fileDirectory: canonicalProjectDirectory(discoveryCwd),
 			warningsSeen,
 		};
 	}
@@ -2863,6 +2991,7 @@ export class Settings {
 		return {
 			settings: this.#migrateRawSettings(project.settings, read.quarantineInvalid),
 			fileSettings: read.fileSettings,
+			fileDirectory: read.fileDirectory,
 			shellPathSource: project.shellPathSource,
 			sourcePaths: [
 				...new Set([
@@ -2912,6 +3041,7 @@ export class Settings {
 	/** Adopts the read-side state of a project read whose layer is being committed. */
 	#commitProjectRead(result: ProjectSettingsReadResult): void {
 		this.#projectFileSettings = result.fileSettings;
+		this.#projectFileDirectory = result.fileDirectory;
 		this.#projectShellPathSource = result.shellPathSource;
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;

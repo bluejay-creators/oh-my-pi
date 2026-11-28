@@ -25,6 +25,21 @@ export interface BashApprovalPatternRule {
 	captainException?: string;
 }
 
+/** Project opt-ins; only globally trusted kinds can become approval exceptions. */
+export type BashProjectException = { kind: "literal"; command: string } | { kind: "personal-pinned-pr" };
+
+/** Validated authority from the actual global layer and the startup project's native config. */
+export type TrustedBashProjectExceptions = {
+	projectDirectory: string;
+	ledgerPath: string;
+	rules: readonly BashProjectException[];
+};
+
+export type BashTrustedProjectException = {
+	path: string;
+	kinds: readonly BashProjectException["kind"][];
+};
+
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -201,6 +216,27 @@ export const cfgBashPatterns = register({
 		description:
 			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
 	},
+});
+
+/** Opt-ins are read only from the exact startup project's own .omp/config.yml. */
+export const cfgBashProjectExceptions = register({
+	id: "bash.projectExceptions",
+	type: "array",
+	default: [] as readonly BashProjectException[],
+});
+
+/** Authority is read from the actual global layer, never the effective merged value. */
+export const cfgBashTrustedProjectExceptions = register({
+	id: "bash.trustedProjectExceptions",
+	type: "array",
+	default: [] as readonly BashTrustedProjectException[],
+});
+
+/** Absolute spend-ledger path, authoritative only in the actual global layer. */
+export const cfgBashProjectExceptionLedgerPath = register({
+	id: "bash.projectExceptionLedgerPath",
+	type: "string",
+	default: undefined,
 });
 
 export const cfgBashAllowedEnvVars = register({
