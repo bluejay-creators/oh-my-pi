@@ -27,6 +27,9 @@ import {
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
+import { spendCaptainGrant } from "../../tools/captain-grant";
+import type { BashTool, BashToolInput } from "../../tools/bash";
+import { cfgToolsCaptainGrant } from "../../tools/settings";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
@@ -414,6 +417,26 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason: resolved.reason,
 		};
+		if (approvalCheck.required && resolved.policy === "prompt" && this.tool.name === "bash" &&
+			pendingSafetyChecks.length === 0 && approvalSettings && cfgToolsCaptainGrant.get(approvalSettings).enabled === true) {
+			const nativeBash = this.tool as unknown as Partial<Pick<BashTool, "prepareCaptainGrant">>;
+			const prepared = await nativeBash.prepareCaptainGrant?.(effectiveParams as unknown as BashToolInput);
+			if (prepared) {
+				const canonical = resolveApproval(this.tool, prepared.params, approvalMode, userPolicies,
+					approvalGrants, restrictions, context);
+				if (canonical.policy === "deny") {
+					cancelPreflight();
+					throw denyError(canonical, this.tool.name);
+				}
+				if (canonical.policy === "prompt" && await spendCaptainGrant(
+					prepared.params, prepared.cwd, toolCallId,
+					context?.sessionManager?.getSessionId() ?? this.runner.sessionId ?? "", approvalSettings, signal,
+				)) {
+					effectiveParams = prepared.params as Static<TParameters>;
+					approvalCheck.required = false;
+				}
+			}
+		}
 
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];

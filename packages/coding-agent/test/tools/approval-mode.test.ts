@@ -12,6 +12,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { BashTool } from "../../src/tools/bash";
 
 const BASE_SETTINGS = {
 	"async.enabled": false,
@@ -86,6 +87,64 @@ describe("tools.approvalMode setting", () => {
 		if (!bash) throw new Error("Expected bash tool");
 		return bash;
 	}
+
+	it("never consults captain grants for deny/allow and ignores a pane-planted helper", async () => {
+		const helper = path.join(tempDir, "grant-helper");
+		const marker = path.join(tempDir, "grant-helper-called");
+		fs.writeFileSync(helper, `#!/bin/sh\n/usr/bin/touch '${marker}'\nexit 1\n`, { mode: 0o700 });
+		const oldHelper = process.env.OMP_CAPTAIN_GRANT_HELPER;
+		const oldRole = process.env.OMP_CAPTAIN_GRANT_ROLE;
+		process.env.OMP_CAPTAIN_GRANT_HELPER = helper;
+		process.env.OMP_CAPTAIN_GRANT_ROLE = "testrole";
+		try {
+			await expect(bashTool().execute("grant-deny", { command: "echo blocked" }, undefined, undefined, {
+				settings: approvalSettings({ "tools.approval": { bash: "deny" } }),
+			} as AgentToolContext)).rejects.toThrow();
+			expect(fs.existsSync(marker)).toBe(false);
+			await bashTool().execute("grant-allowed", { command: "echo allowed" }, undefined, undefined, {
+				settings: approvalSettings({ "tools.approval": { bash: "allow" } }),
+			} as AgentToolContext);
+			expect(fs.existsSync(marker)).toBe(false);
+			await expect(bashTool().execute("grant-prompt", { command: "echo prompt" }, undefined, undefined, {
+				settings: approvalSettings({ "tools.approval": { bash: "prompt" } }),
+			} as AgentToolContext)).rejects.toThrow(/requires approval but no interactive UI available/);
+			expect(fs.existsSync(marker)).toBe(false);
+		} finally {
+			if (oldHelper === undefined) delete process.env.OMP_CAPTAIN_GRANT_HELPER;
+			else process.env.OMP_CAPTAIN_GRANT_HELPER = oldHelper;
+			if (oldRole === undefined) delete process.env.OMP_CAPTAIN_GRANT_ROLE;
+			else process.env.OMP_CAPTAIN_GRANT_ROLE = oldRole;
+		}
+	});
+
+	it("pins the workspace-root alias using the same cwd that native bash executes", async () => {
+		const native = bashTool() as unknown as BashTool;
+		const prepared = await native.prepareCaptainGrant({ command: "pwd -P", cwd: "/" });
+		expect(prepared?.cwd).toBe(fs.realpathSync(path.join(tempDir, "cwd")));
+		const result = await bashTool().execute("root-cwd-grant", prepared!.params, undefined, undefined, {
+			settings: approvalSettings({ "tools.approval": { bash: "allow" } }),
+		} as AgentToolContext);
+		expect(textOf(result)).toContain(prepared!.cwd);
+	});
+
+	it("executes the pinned canonical cwd after the original symlink is retargeted", async () => {
+		const first = path.join(tempDir, "first");
+		const second = path.join(tempDir, "second");
+		const alias = path.join(tempDir, "alias");
+		fs.mkdirSync(first);
+		fs.mkdirSync(second);
+		fs.symlinkSync(first, alias);
+		const native = bashTool() as unknown as BashTool;
+		const prepared = await native.prepareCaptainGrant({ command: "pwd -P", cwd: alias });
+		expect(prepared?.cwd).toBe(fs.realpathSync(first));
+		fs.unlinkSync(alias);
+		fs.symlinkSync(second, alias);
+		const result = await bashTool().execute("symlink-cwd-grant", prepared!.params, undefined, undefined, {
+			settings: approvalSettings({ "tools.approval": { bash: "allow" } }),
+		} as AgentToolContext);
+		expect(textOf(result)).toContain(fs.realpathSync(first));
+		expect(textOf(result)).not.toContain(fs.realpathSync(second));
+	});
 
 	it("yolo mode (default) bypasses approval for non-overriding tool calls", async () => {
 		const settings = approvalSettings();

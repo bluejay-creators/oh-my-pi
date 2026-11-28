@@ -148,6 +148,57 @@ In the interactive UI the prompt docks above the composer until answered with a 
 
 An Ask and remember prompt with grants lists the **Remember across sessions** toggle and the grant choices above **Approve Once**, which is highlighted on mount. `Enter` on the toggle flips it, and the grant labels switch to their **Always …** forms. `Ctrl+Enter` still approves only this call.
 
+### One-shot captain grants
+
+Captain ruling fm-reo41: "yes". Immediately before a final native **bash prompt**, omp may spend an
+exact-command captain grant. Native denies and already-allowed calls never invoke the helper.
+Only a literal, stateless single command is eligible; compounds, wrappers and uncertain expansion still prompt.
+BashTool resolves its own cwd semantics once (including the `/` workspace alias), canonicalizes symlinks,
+and privately binds that same canonical directory to both authorization and execution.
+
+The helper is not an approval oracle. Omp independently verifies the UV v2 card/grant and fresh v2 spend
+receipt against pinned ES256 keys (including WebAuthn UV assertions), binding the exact command bytes, cwd,
+authenticated role, caller-generated nonce, grant/card id and spend sequence. It requires one use, no retries,
+and an unexpired validity window no longer than 15 minutes. Integrity-only and v1 ask grants cannot allow.
+Missing helpers, missing proofs, errors, malformed replies or a one-second deadline retain the normal prompt.
+Successful spends log card/grant/spend ids, time and session, never command text.
+
+The `tools.captainGrant.enabled` setting defaults to `false`. Enabling it also requires a complete root-installed
+policy, selected by `tools.captainGrant.file` (default `/Library/Application Support/CaptainSigner/omp-grant-policy.json`).
+Omp verifies the policy file and **every parent directory** are root-owned and not group/other/pane-writable;
+a project setting selecting a user-owned policy fails closed. No helper, pins, role or verifier policy is
+selected from pane environment, and the helper inherits no pane environment.
+
+The captain-run root `captain-signer-install` step writes that policy beside the existing pins, mode `0644`.
+It is not installed or activated by Home Manager. The policy names a fixed helper, an interpreter allowlist,
+and the endpoint/pin paths; no generic shell is accepted:
+
+| Root policy field | Meaning |
+| --- | --- |
+| `helper`, `interpreters` | Fixed absolute installed Python helper and trusted Python interpreter allowlist; no PATH lookup |
+| `pins`, `presencePolicy` | Absolute immutable pinned keys and policy files |
+| `signerSocket`, `delivery` | Explicit signer endpoint and `signer-ledger` answer delivery; never a pane bundle path |
+| `durableSocket` | Authoritative durable service endpoint |
+| `role` | Optional expected role restriction; never supplies authority |
+| `auditHome` | Optional helper audit directory |
+
+The helper, interpreters, pins and policy chains must also be immutable root-controlled paths with protected parents.
+An incomplete installer policy (for example missing service paths) remains inert and prompts normally.
+Omp reads the service's live native session attachment, holder and epoch and checks the MCP holder's process ancestry;
+unavailable, ambiguous, stale or mismatched attachment means prompt.
+
+Approved phone answers import directly into the signer ledger; no bundle file is delivered to a pane.
+Within the same one-second deadline, omp computes `sha256(JCS({tool:"shell",command,cwd}))`, discovers the
+decided card with `offer-status --action-sha256`, then authorizes that exact `--card-id`.
+The offer publisher must use the gate's **already canonical** cwd, the same host and call id, and a TTL
+no longer than 900 seconds (600 recommended). Local offer boundaries should reject non-realpath cwd;
+never reinterpret a raw `/` workspace alias or recanonicalize frozen/signed action bytes.
+
+The proof-export helper options are an agent-runtime prerequisite. Jarvis's phone UV shell-action card and
+delivery surface remain a separate missing UI dependency. Tests use fresh TEST keys and isolated signer
+state; they never enable a production trust bypass or touch the installed signer. Set `OMP_TEST_CAPTAIN_RUNTIME`
+only for the test harness to point at the prerequisite checkout.
+
 ### Unanswered approvals
 
 `tools.approvalTimeout` sets an interactive approval deadline in seconds. It defaults to `0` (no deadline); leaving it unset also preserves the unlimited wait. For unattended fleet panes:
