@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from ".";
@@ -12,9 +13,23 @@ export interface CmdcheckEnvironment {
 	path?: string;
 	source: "shell" | "snapshot";
 	script?: string;
+	env: Record<string, string>;
 }
 
 const shellEnvironments = new WeakMap<ToolSession, { sessionId: string | undefined; cwd: string; environment: CmdcheckEnvironment }>();
+const CHECKER_ENV_KEYS = ["PATH", "HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH", "GH_PAGER", "PAGER",
+	"GH_FORCE_TTY", "GH_CONFIG_DIR", "GIT_PAGER", "LESS", "LESSOPEN"];
+
+/** Transport only environment variables that can select executable/configuration/pager behavior. */
+function checkerEnvironment(env: Record<string, string | undefined>): Record<string, string> {
+	const selected: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined && (CHECKER_ENV_KEYS.includes(key) || key.startsWith("GIT_"))) {
+			selected[key] = value;
+		}
+	}
+	return selected;
+}
 
 /** Called only after a real persistent-shell refresh; a failed refresh clears stale state. */
 export function recordBashCmdcheckEnvironment(session: ToolSession, cwd: string, env?: Record<string, string>, script?: string,
@@ -24,13 +39,14 @@ export function recordBashCmdcheckEnvironment(session: ToolSession, cwd: string,
 		return;
 	}
 	shellEnvironments.set(session, { sessionId: identity.sessionId, cwd: fs.realpathSync(cwd),
-		environment: { path: env.PATH, source: "shell", script } });
+		environment: { path: env.PATH, source: "shell", script, env: checkerEnvironment(env) } });
 }
 
 export function getBashCmdcheckEnvironment(session: ToolSession, cwd: string): CmdcheckEnvironment {
 	const cached = shellEnvironments.get(session);
 	if (cached && cached.sessionId === (session.getSessionId?.() ?? undefined) && cached.cwd === cwd) return cached.environment;
-	return { path: session.settings.getShellConfig().env?.PATH ?? process.env.PATH, source: "snapshot" };
+	return { path: session.settings.getShellConfig().env?.PATH ?? process.env.PATH, source: "snapshot",
+		env: checkerEnvironment(process.env) };
 }
 
 const CMD_CHECK_CLASSES = ["read", "quoted-data", "unknown", "policy"];
@@ -50,6 +66,8 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 	const started = performance.now();
 	let verdict = "defer";
 	let commandClass = "unavailable";
+	let environmentFd: number | undefined;
+	let environmentDirectory: string | undefined;
 	try {
 		const bash = settings.getGlobalSettings?.().bash;
 		const config = bash && typeof bash === "object" ? (bash as Record<string, unknown>).cmdcheck : undefined;
@@ -90,16 +108,27 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 			? Math.max(1, Math.min(1000, Math.floor(timeoutMs))) : 1000;
 		const argv = ["check", "--cwd", cwd, "--policy", policy, "--json"];
 		if (environment.path !== undefined) argv.push("--path", environment.path, "--path-source", environment.source);
+		// An unlinked read-only descriptor keeps configuration out of argv and inherited env.
+		environmentDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cmdcheck-env-"));
+		const environmentFile = path.join(environmentDirectory, "environment.json");
+		fs.writeFileSync(environmentFile, JSON.stringify(environment.env), { flag: "wx", mode: 0o600 });
+		environmentFd = fs.openSync(environmentFile, "r");
+		fs.unlinkSync(environmentFile);
+		fs.rmdirSync(environmentDirectory);
+		environmentDirectory = undefined;
+		argv.push("--env-json", "3", "--env-source", environment.source === "shell" ? "seed" : "snapshot");
 		argv.push("--executables-json", JSON.stringify(executables));
 		const result = spawnSync(executable, argv, {
 			cwd,
 			input: command,
 			encoding: "utf8",
 			shell: false,
+			// The immutable executable needs no inherited environment. Git inputs travel only in --env-json.
+			env: {},
 			timeout,
 			killSignal: "SIGKILL",
 			maxBuffer: 64 * 1024,
-			stdio: ["pipe", "pipe", "ignore"],
+			stdio: ["pipe", "pipe", "ignore", environmentFd],
 		});
 		if (result.error || result.status !== 0 || result.signal || performance.now() - started > timeout) {
 			commandClass = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
@@ -137,6 +166,8 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 		commandClass = "failed";
 		return undefined;
 	} finally {
+		if (environmentFd !== undefined) fs.closeSync(environmentFd);
+		if (environmentDirectory !== undefined) fs.rmSync(environmentDirectory, { recursive: true, force: true });
 		logger.debug("bash.cmdcheck", { verdict, class: commandClass, latencyMs: performance.now() - started });
 	}
 }

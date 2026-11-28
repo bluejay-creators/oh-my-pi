@@ -31,7 +31,10 @@ describe("bash command checker front layer", () => {
 		fs.writeFileSync(executable, `#!${BUN}
 import * as fs from 'node:fs';
 const behavior = JSON.parse(fs.readFileSync(${JSON.stringify(behavior)}, 'utf8'));
-fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({argv:process.argv.slice(2),cwd:process.cwd(),stdin:fs.readFileSync(0,'utf8')})+'\\n');
+const envFd = Number(process.argv[process.argv.indexOf('--env-json')+1]);
+const transportedEnv = JSON.parse(fs.readFileSync(envFd, 'utf8'));
+const envStat = fs.fstatSync(envFd);
+fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({argv:process.argv.slice(2),cwd:process.cwd(),stdin:fs.readFileSync(0,'utf8'),env:process.env,transportedEnv,envMode:envStat.mode & 0o777,envLinks:envStat.nlink})+'\\n');
 if (behavior.crash) process.exit(3);
 // Exercise the OS process deadline: fake JS timers cannot kill a spawned process.
 if (behavior.sleep) { process.on('SIGTERM', () => {}); await Bun.sleep(behavior.sleep); }
@@ -65,7 +68,8 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		return new BashTool(lastSession);
 	}
 
-	function calls(): Array<{ argv: string[]; cwd: string; stdin: string }> {
+	function calls(): Array<{ argv: string[]; cwd: string; stdin: string; env: Record<string, string>;
+		transportedEnv: Record<string, string>; envMode: number; envLinks: number }> {
 		return fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 	}
 
@@ -235,6 +239,64 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		bash.approval({ command: "ls -l" });
 		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", "/usr/bin:/bin", "--path-source", "shell"]);
 		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["ls", "-l"], resolvedExecutable: fs.realpathSync("/bin/ls") }]);
+	});
+
+	it("passes exactly the seeded Git environment with seed provenance", () => {
+		const bash = subject();
+		const env = {
+			PATH: "/usr/bin:/bin", HOME: path.join(dir, "seed-home"), XDG_CONFIG_HOME: path.join(dir, "seed-xdg"),
+			GIT_CONFIG_GLOBAL: path.join(dir, "global.gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null",
+			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.sshCommand", GIT_CONFIG_VALUE_0: "/bin/false",
+			GIT_SSH_COMMAND: "/bin/false", GIT_TEST_EMPTY: "", UNRELATED_SECRET: "not-for-checker",
+			RIPGREP_CONFIG_PATH: "/seed/rg.conf", GH_PAGER: "seed-gh-pager", PAGER: "seed-pager", GH_FORCE_TTY: "1",
+			GH_CONFIG_DIR: "/seed/gh", GIT_PAGER: "seed-git-pager", LESS: "-R", LESSOPEN: "|seed-less %s",
+		};
+		recordBashCmdcheckEnvironment(lastSession, dir, env);
+		env.GIT_CONFIG_VALUE_0 = "changed-after-refresh";
+		bash.approval({ command: "/usr/bin/printf example" });
+		const argv = calls()[0]!.argv;
+		expect(argv[argv.indexOf("--env-source") + 1]).toBe("seed");
+		expect(calls()[0]!.transportedEnv).toEqual({
+			PATH: "/usr/bin:/bin", HOME: path.join(dir, "seed-home"), XDG_CONFIG_HOME: path.join(dir, "seed-xdg"),
+			GIT_CONFIG_GLOBAL: path.join(dir, "global.gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null",
+			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.sshCommand", GIT_CONFIG_VALUE_0: "/bin/false",
+			GIT_SSH_COMMAND: "/bin/false", GIT_TEST_EMPTY: "",
+			RIPGREP_CONFIG_PATH: "/seed/rg.conf", GH_PAGER: "seed-gh-pager", PAGER: "seed-pager", GH_FORCE_TTY: "1",
+			GH_CONFIG_DIR: "/seed/gh", GIT_PAGER: "seed-git-pager", LESS: "-R", LESSOPEN: "|seed-less %s",
+		});
+		expect(JSON.stringify(log.mock.calls)).not.toContain("global.gitconfig");
+	});
+
+	it("labels process environment as snapshot before a real shell seed and scrubs the child", () => {
+		const overrides = { HOME: path.join(dir, "process-home"), XDG_CONFIG_HOME: path.join(dir, "process-xdg"),
+			GIT_CONFIG_GLOBAL: path.join(dir, "process.gitconfig"), GIT_TRANSPORT_TEST: "process-git", UNRELATED_SECRET: "private-sentinel",
+			RIPGREP_CONFIG_PATH: "/process/rg.conf", GH_PAGER: "process-gh-pager", PAGER: "process-pager",
+			GH_FORCE_TTY: "1", GH_CONFIG_DIR: "/process/gh", GIT_PAGER: "process-git-pager", LESS: "-R", LESSOPEN: "|process-less %s" };
+		const saved = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
+		Object.assign(process.env, overrides);
+		try {
+			subject().approval({ command: "/usr/bin/printf example" });
+			const call = calls()[0]!;
+			expect(call.argv[call.argv.indexOf("--env-source") + 1]).toBe("snapshot");
+			const expected: Record<string, string> = {};
+			for (const [key, value] of Object.entries(process.env)) {
+				if (value !== undefined && (["PATH", "HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH", "GH_PAGER", "PAGER",
+					"GH_FORCE_TTY", "GH_CONFIG_DIR", "GIT_PAGER", "LESS", "LESSOPEN"].includes(key) || key.startsWith("GIT_"))) expected[key] = value;
+			}
+			expect(call.transportedEnv).toEqual(expected);
+			expect(Object.keys(call.env).filter(key => ["PATH", "HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH",
+				"GH_PAGER", "PAGER", "GH_FORCE_TTY", "GH_CONFIG_DIR", "LESS", "LESSOPEN"].includes(key) || key.startsWith("GIT_"))).toEqual([]);
+			expect(call.env.UNRELATED_SECRET).toBeUndefined();
+			expect(JSON.stringify(log.mock.calls)).not.toContain("private-sentinel");
+			expect(call.argv[call.argv.indexOf("--env-json") + 1]).toBe("3");
+			expect(call.envMode).toBe(0o600);
+			expect(call.envLinks).toBe(0);
+		} finally {
+			for (const [key, value] of Object.entries(saved)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
 	});
 
 	it("clears failed or session/cwd-mismatched shell refreshes instead of trusting stale PATH", () => {
