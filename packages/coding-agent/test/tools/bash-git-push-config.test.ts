@@ -20,15 +20,15 @@ describe("Git push configuration query", () => {
 		const pattern = new RegExp(GIT_PUSH_CONFIG_PATTERN);
 		for (const key of [
 			"remote.origin.url", "remote.origin.mirror", "remote.origin.push", "remote.origin.pushurl",
-			"push.default", "push.followtags", "remote.pushdefault", "url.ssh://git@host/.pushinsteadof",
-			"url..pushinsteadof", "branch.Feature.With.Dots/Topic.remote",
+			"push.default", "push.followtags", "push.pushoption", "remote.pushdefault", "remote.origin.receivepack",
+			"url.ssh://git@host/.pushinsteadof", "url.base.insteadof", "url..pushinsteadof", "branch.Feature.With.Dots/Topic.remote",
 			"branch.Feature.With.Dots/Topic.pushremote", "branch.Feature.With.Dots/Topic.merge",
 		]) {
 			expect(pattern.test(key)).toBe(true);
 		}
 		for (const key of [
 			"core.bare", "remote.other.url", "remote.Origin.url", "push.default.extra",
-			"branch.topic.rebase", "url.base.insteadof", "prefix.remote.origin.url", "remote.origin.url.suffix",
+			"branch.topic.rebase", "url.base.other", "prefix.remote.origin.url", "remote.origin.url.suffix",
 		]) {
 			expect(pattern.test(key)).toBe(false);
 		}
@@ -138,7 +138,7 @@ describe("parseGitPushConfig", () => {
 			originRecord + "core.bare\nfalse\0",
 			originRecord + "remote.Origin.url\nssh://elsewhere.invalid/repo\0",
 			originRecord + "remote.other.pushurl\nssh://elsewhere.invalid/repo\0",
-			originRecord + "url.base.insteadof\nssh://host/\0",
+			originRecord + "remote.other.receivepack\ncustom\0",
 		]) {
 			expect(parseGitPushConfig(output)).toBeUndefined();
 		}
@@ -162,7 +162,8 @@ describe("isGitPushBranchConfigSafe", () => {
 	it("rejects mirror, refspec, alternate URL, follow-tags, and URL rewrites by presence", () => {
 		for (const key of [
 			"remote.origin.mirror", "remote.origin.push", "remote.origin.pushurl", "push.followtags",
-			"url.ssh://alternate.invalid/.pushinsteadof", "url..pushinsteadof",
+			"url.ssh://alternate.invalid/.pushinsteadof", "url..pushinsteadof", "url.base.insteadof",
+			"remote.origin.receivepack", "push.pushoption",
 		]) {
 			for (const value of ["", "false", "true", "0", "refs/heads/*:refs/heads/*", "ssh://git@example.invalid/"]) {
 				expect(isGitPushBranchConfigSafe(parseWithOrigin(`${key}\n${value}`))).toBe(false);

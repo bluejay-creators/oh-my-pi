@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
+import { approvalGitOutput, assessFeaturePush, type GitApprovalCommand } from "./bash-git-feature-push";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { unwrapOrdinaryApprovalEnv } from "./bash-env-wrapper";
@@ -483,18 +483,6 @@ interface BashPatternPolicy {
 	allowedEnvVars: string[];
 }
 
-interface GitApprovalCommand {
-	argv: string[];
-	configArgv: string[];
-	executable: string;
-	searchPath: string | undefined;
-	directory: string | undefined;
-	configOverride: boolean;
-	repositoryOverride: boolean;
-	pathUncertain: boolean;
-	unknown: boolean;
-}
-
 interface ApprovalDirectory {
 	directory: string | undefined;
 	sawSymlink: boolean;
@@ -682,157 +670,6 @@ function normalizeGitApprovalArgv(
 	}
 	if (unknown.includes(i)) return undefined;
 	return result(argv.slice(i));
-}
-
-// Approval is synchronous. Port the bounded, read-only Git query used by the
-// feature-push policy; never execute any text from the command being assessed.
-function approvalGitOutput(git: GitApprovalCommand, args: string[], rejectWarnings = false): string | undefined {
-	if (!git.directory) return undefined;
-	try {
-		const result = Bun.spawnSync({
-			cmd: [git.executable, "-C", git.directory, ...args],
-			stdin: "ignore", stdout: "pipe", stderr: rejectWarnings ? "pipe" : "ignore", timeout: 1000,
-			env: { ...Bun.env, PATH: git.searchPath, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
-		});
-		return result.exitCode === 0 && (!rejectWarnings || !result.stderr?.length) ? result.stdout.toString().trim() : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function approvalGitRefAbsent(git: GitApprovalCommand, ref: string): boolean {
-	if (!git.directory) return false;
-	try {
-		const result = Bun.spawnSync({
-			cmd: [git.executable, "-C", git.directory, "show-ref", "--verify", "--quiet", ref],
-			stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 1000,
-			env: { ...Bun.env, PATH: git.searchPath, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
-		});
-		// Missing is distinct from an unreadable ref or failed Git invocation.
-		return result.exitCode === 1 && result.stderr.length === 0;
-	} catch {
-		return false;
-	}
-}
-
-function isProtectedPushRef(ref: string): boolean {
-	const branch = ref.replace(/^refs\/heads\//u, "");
-	return /^(?:main|master|trunk|staging|kstage|prod|production)$/u.test(branch) || branch.startsWith("release/");
-}
-
-function isFeaturePushRef(ref: string): boolean {
-	return ref.length > 0 && ref !== "HEAD" && !isProtectedPushRef(ref) &&
-		!ref.startsWith("refs/tags/") && !ref.startsWith("refs/remotes/") &&
-		(!ref.startsWith("refs/") || ref.startsWith("refs/heads/")) &&
-		!/[\s:$`*?[\]~^\\]|@\{|\.{2}/u.test(ref) && !ref.startsWith("+") && !ref.startsWith("-");
-}
-
-type FeaturePushAssessment = "safe" | "plain-policy" | "prompt";
-
-function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
-	if (git.argv.some(arg => /^(?:--tags|--follow-tags|--mirror|--all)$/u.test(arg))) return "prompt";
-	if (git.configOverride || git.repositoryOverride || git.unknown || !git.directory) return "prompt";
-	const currentRef = approvalGitOutput(git, [
-		"rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", "HEAD",
-	], true);
-	if (currentRef === undefined || currentRef !== "HEAD" && !currentRef.startsWith("refs/heads/")) return "prompt";
-	const currentBranch = currentRef === "HEAD" ? undefined : currentRef.slice(11);
-	const configOutput = approvalGitOutput(git, ["config", "--null", "--get-regexp", GIT_PUSH_CONFIG_PATTERN], true);
-	const config = configOutput === undefined ? undefined : parseGitPushConfig(configOutput);
-	if (!config || !isGitPushBranchConfigSafe(config, currentBranch)) return "prompt";
-	const positional: string[] = [];
-	let options = true;
-	let forced = false;
-	let semantic = true;
-	let unsupported = false;
-	for (const arg of git.argv.slice(2)) {
-		if (options && arg === "--") { options = false; continue; }
-		if (options && arg.startsWith("-")) {
-			if (/^--force-with-lease(?:=|$)/u.test(arg)) {
-				forced = true;
-				const lease = arg.split("=", 2)[1]?.split(":", 1)[0];
-				if (lease && !isFeaturePushRef(lease)) semantic = false;
-			} else if (/^(?:--force|--force-if-includes|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
-				forced = true;
-				semantic = false;
-			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run|--atomic)$/u.test(arg)) {
-				unsupported = true;
-				semantic = false;
-			}
-		} else positional.push(arg);
-	}
-	if (unsupported) return forced || positional.some(arg => arg.startsWith("+")) ? "prompt" : "plain-policy";
-	const remote = positional.shift();
-	if (remote !== undefined && remote !== "origin") return "prompt";
-	const sourceBranch = (source: string): string | undefined => {
-		if (source === "HEAD") return currentBranch;
-		const name = source.replace(/^refs\/heads\//u, "");
-		if (!name || source.startsWith("refs/") && !source.startsWith("refs/heads/")) return undefined;
-		if (name === currentBranch) return name;
-		return approvalGitOutput(git, [
-			"-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", source,
-		], true) === `refs/heads/${name}` ? name : undefined;
-	};
-	const safeSourceBranch = (branch: string | undefined): boolean => {
-		const pushRemote = branch === undefined ? undefined : config.get(`branch.${branch}.pushremote`);
-		return pushRemote === undefined || pushRemote === "origin";
-	};
-	const hasOriginUpstream = (branch: string | undefined, destination: string): boolean =>
-		branch !== undefined && config.get(`branch.${branch}.remote`) === "origin" &&
-		config.get(`branch.${branch}.merge`) === `refs/heads/${destination.replace(/^refs\/heads\//u, "")}`;
-	const provesRefspec = (source: string, destination: string, branch: string | undefined): boolean => {
-		if (!isFeaturePushRef(destination)) return false;
-		const target = destination.replace(/^refs\/heads\//u, "");
-		const name = source === "HEAD" ? "HEAD" : source.replace(/^refs\/heads\//u, "");
-		if (source === "HEAD") {
-			if (approvalGitOutput(git, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], true) === undefined) return false;
-		} else if (branch === undefined) return false;
-		if (!approvalGitRefAbsent(git, `refs/tags/${name}`)) return false;
-		if (target !== name && !approvalGitRefAbsent(git, `refs/tags/${target}`)) return false;
-		return approvalGitOutput(git, ["check-ref-format", `refs/heads/${target}`]) !== undefined;
-	};
-	if (positional.length === 0) {
-		if (!currentBranch) return "prompt";
-		const branchRemote = config.get(`branch.${currentBranch}.remote`);
-		const effectiveRemote = remote ?? config.get(`branch.${currentBranch}.pushremote`) ??
-			config.get("remote.pushdefault") ?? branchRemote ?? "origin";
-		if (effectiveRemote !== "origin") return "prompt";
-		const pushDefault = config.get("push.default") ?? "simple";
-		const merge = config.get(`branch.${currentBranch}.merge`);
-		let destination = currentBranch;
-		if (pushDefault === "upstream") {
-			if (branchRemote !== "origin" || !merge?.startsWith("refs/heads/")) return "prompt";
-			destination = merge;
-		} else if (pushDefault === "simple" && (branchRemote ?? "origin") === "origin" &&
-			merge !== undefined && merge !== `refs/heads/${currentBranch}`) return "prompt";
-		// Only Git's configured upstream is authoritative for implicit force.
-		// An origin tracking ref can be stale or can name a remote-only tag.
-		if (forced && !hasOriginUpstream(currentBranch, destination)) return "prompt";
-		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
-	}
-	let feature = false;
-	for (const refspec of positional) {
-		if (refspec.startsWith(":")) return "plain-policy";
-		const forceRef = refspec.startsWith("+");
-		if (forceRef) semantic = false;
-		const parts = (forceRef ? refspec.slice(1) : refspec).split(":");
-		if (parts.length > 2) return "prompt";
-		if (parts.some(part => part.startsWith("refs/tags/"))) return "prompt";
-		const source = parts[0]!;
-		const branch = sourceBranch(source);
-		if (!safeSourceBranch(branch)) return "prompt";
-		const implicit = parts.length === 1;
-		const destination = parts[1] ?? (source === "HEAD" ? currentBranch : source);
-		if (!destination || destination === "HEAD") return "prompt";
-		// Explicit unqualified colon destinations do not consult branch.merge:
-		// even a matching upstream name must not disguise a remote-only tag.
-		if ((forced || forceRef) && !destination.startsWith("refs/heads/") &&
-			(!implicit || !hasOriginUpstream(branch, destination))) return "prompt";
-		if (!isFeaturePushRef(destination)) { semantic = false; continue; }
-		feature = true;
-		if (semantic && !provesRefspec(source, destination, branch)) return "prompt";
-	}
-	return feature && semantic ? "safe" : "plain-policy";
 }
 
 function isGitConfigRead(args: readonly string[]): boolean {
@@ -1981,10 +1818,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return { tier: "exec", override: true, policy: "deny", reason: "Blocked by command checker" };
 		}
 		if (checked?.verdict === "allow" && checked.environment &&
-			getBashCmdcheckEnabledClasses(this.session.settings).includes(checked.class)) {
+			getBashCmdcheckEnabledClasses(this.session.settings).includes(checked.class) &&
+			(checked.class !== "feature-push" || command === checkedCommand)) {
 			// No allow can erase a deny hidden by another layer's pattern list.
 			const layerRules = (this.session.settings.getConfiguredLayerValues?.(cfgBashPatterns) ?? [])
 				.flatMap(value => getBashApprovalPatternRules(value));
+			let protectedPrompt: BashApprovalPatternRule | undefined;
+			if (checked.class === "feature-push") {
+				const argv = extractSimpleApprovalShellSegments(command)?.[0]?.argv;
+				const spellings = argv ? [command, argv.join(" "), ["git", ...argv.slice(1)].join(" ")] : [command];
+				protectedPrompt = [...layerRules, ...authority.rules, ...policy.rules].find(rule => {
+					if (rule.approval !== "prompt") return false;
+					const words = tokenizeShellSegments(rule.match)[0];
+					if (!words || path.basename(words[0] ?? "") !== "git" || words[1] !== "push") return false;
+					const target = words.at(-1)!;
+					const destination = target.includes(":") ? target.slice(target.lastIndexOf(":") + 1) : target;
+					if ((words.length < 4 && !target.includes(":")) || !destination.replaceAll("*", "")) return false;
+					return spellings.some(source => commandMatchesBashApprovalPattern(source, rule.match));
+				});
+			}
 			const denies = [...layerRules, ...authority.rules, ...policy.rules].filter(rule => rule.approval === "deny");
 			const denySources = command === checkedCommand && base === checkedCwd
 				? [{ command, cwd: base }] : [{ command, cwd: base }, { command: checkedCommand, cwd: checkedCwd }];
@@ -2010,6 +1862,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return { tier: "exec", override: true, policy: "deny", reason: `Blocked by bash pattern: ${deny.match}` };
 				}
 			}
+			if (protectedPrompt) return { tier: "exec", override: true, policy: "prompt",
+				reason: `Prompt required by protected push pattern: ${protectedPrompt.match}` };
 			this.#checkerAdmissions.set(admissionKey, {
 				environment: checked.environment, command: checked.command ?? checkedCommand, cwd: checkedCwd,
 			});

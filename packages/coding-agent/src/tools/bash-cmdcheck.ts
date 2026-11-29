@@ -9,6 +9,7 @@ import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { resolveImmutableCmdcheckFile } from "./bash-cmdcheck-trust";
 import { isBashCmdcheckSyntaxArgv, resolveBashCmdcheckEnv, resolveBashCmdcheckExecutable } from "./bash-cmdcheck-dispatch";
 import { unwrapBashCmdcheckSource } from "./bash-cmdcheck-source";
+import { checkCmdcheckFeaturePush, resolvePinnedFeaturePushExecutable } from "./bash-cmdcheck-feature-push";
 
 export interface CmdcheckEnvironment {
 	readonly path: string;
@@ -120,6 +121,19 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 		return undefined;
 	}
 	const deadline = started + timeoutMs(config);
+	if (environment?.commandClass === "feature-push") {
+		// The Go deny/read probe gets no class-specific auth selectors. Every value still comes
+		// from the retained admission, while all Git proofs and actual dispatch keep that exact object.
+		const base: Record<string, string> = {};
+		for (const [key, value] of Object.entries(environment.env)) {
+			if (key === "PATH" || BASE_ENV.includes(key) || key.startsWith("LC_") || FIXED_DEFAULTS.includes(key)) base[key] = value;
+		}
+		const probe: CmdcheckEnvironment = Object.freeze({ path: environment.path, source: "controlled",
+			env: Object.freeze(base), builtins: Object.freeze(shellBuiltins(base, false)), commandClass: "feature-push" });
+		const result = checkWithEnvironment(settings, command, cwd, probe, toolCommands, deadline, environment);
+		return result?.verdict === "deny" || (result?.class === "feature-push" && result.command &&
+			result.environment === environment) ? result : undefined;
+	}
 	if (environment) {
 		const result = checkWithEnvironment(settings, command, cwd, environment, toolCommands, deadline);
 		return result?.verdict === "allow" && environment.commandClass !== undefined && result.class !== environment.commandClass
@@ -129,7 +143,7 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 	let attempted = false;
 	for (const commandClass of classes.length ? classes : [undefined]) {
 		if (performance.now() >= deadline) break;
-		const selected = getBashCmdcheckControlledEnvironment(settings, commandClass);
+		const selected = getBashCmdcheckControlledEnvironment(settings, commandClass === "feature-push" ? undefined : commandClass);
 		if (!selected) continue;
 		attempted = true;
 		const result = checkWithEnvironment(settings, command, cwd, selected, toolCommands, deadline);
@@ -146,7 +160,7 @@ function validIdentity(argv: string[], identity: string): boolean {
 		(identity === `omp-builtin:${argv[0]}` || (isBashCmdcheckSyntaxArgv(argv) && identity === `omp-self-shell:${argv[0]}`)));
 }
 function checkWithEnvironment(settings: Settings, command: string, cwd: string, environment: CmdcheckEnvironment,
-	toolCommands: ReadonlySet<string> | undefined, deadline: number): CmdcheckResult | undefined {
+	toolCommands: ReadonlySet<string> | undefined, deadline: number, retainedFeatureEnvironment?: CmdcheckEnvironment): CmdcheckResult | undefined {
 	const started = performance.now();
 	let verdict = "defer", commandClass = "unavailable";
 	let environmentFd: number | undefined;
@@ -161,6 +175,16 @@ function checkWithEnvironment(settings: Settings, command: string, cwd: string, 
 		const source = unwrapBashCmdcheckSource(command, environment.env, toolCommands);
 		if (!source) { commandClass = "unresolved"; return undefined; }
 		const resolutionCwd = source.segments.some(segment => segment.cwdUnknown || segment.cwdUnknownAfter || segment.argv?.[0] === "cd") ? undefined : cwd;
+		const leaf = source.segments[0]?.argv;
+		const featureAttempt = policy.enabledClasses.includes("feature-push") && source.command === command &&
+			source.segments.length === 1 && leaf?.[1] === "push" && path.basename(leaf[0] ?? "") === "git";
+		const featurePolicy = featureAttempt
+			? JSON.parse(fs.readFileSync(policy.path, "utf8")) as Record<string, unknown> : undefined;
+		const featureGit = featurePolicy && resolvePinnedFeaturePushExecutable(featurePolicy.feature_push_git, "git");
+		if (featureAttempt && (!featureGit || (leaf![0] !== "git" && leaf![0] !== featureGit))) {
+			commandClass = "untrusted-feature-git";
+			return undefined;
+		}
 		const executables: Array<{ argv: string[]; resolvedExecutable: string }> = [];
 		const classifiedCommands = [source.command, ...source.denyCommands];
 		for (const segment of source.segments) {
@@ -169,7 +193,8 @@ function checkWithEnvironment(settings: Settings, command: string, cwd: string, 
 			const isEnv = argv[0] === "env" || (path.isAbsolute(argv[0]!) && path.basename(argv[0]!) === "env");
 			const wrapped = isEnv ? resolveBashCmdcheckEnv(argv, segment.text, resolutionCwd, environment, toolCommands) : undefined;
 			if (isEnv && (!wrapped || segment.resolvedExpansion)) { commandClass = "unresolved"; return undefined; }
-			const selected = wrapped?.resolvedExecutable ?? resolveBashCmdcheckExecutable(argv, resolutionCwd, environment.path, environment.builtins);
+			const selected = featureAttempt ? featureGit : wrapped?.resolvedExecutable ??
+				resolveBashCmdcheckExecutable(argv, resolutionCwd, environment.path, environment.builtins);
 			if (!selected) { commandClass = "unresolved"; return undefined; }
 			executables.push({ argv: wrapped?.argv ?? [...argv], resolvedExecutable: selected });
 			if (wrapped) classifiedCommands.push(wrapped.innerCommand);
@@ -221,6 +246,26 @@ function checkWithEnvironment(settings: Settings, command: string, cwd: string, 
 		if (value.verdict === "allow" && (!value.segments.length || (value.class === "durable-client" &&
 			!value.segments.some(segment => segment.kind === "durable-client")))) {
 			commandClass = "mismatched"; return undefined;
+		}
+		// The checker owns read classification; this reviewed hook increment owns only a whole literal push.
+		// Keep a checker deny authoritative, and do not let unwrapping widen this route.
+		if (value.verdict !== "deny" && featureAttempt && featurePolicy && featureGit) {
+			const featureEnvironment = retainedFeatureEnvironment ?? (environment.commandClass === "feature-push"
+				? environment : getBashCmdcheckControlledEnvironment(settings, "feature-push"));
+			const selected = featureGit;
+			const owners = featurePolicy.feature_push_allowed_owners;
+			const protectedBranches = featurePolicy.protected_branches;
+			const execution = selected && featureEnvironment && Array.isArray(owners) && owners.length > 0 &&
+				owners.every(owner => typeof owner === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/u.test(owner)) &&
+				Array.isArray(protectedBranches) && protectedBranches.every(branch => typeof branch === "string" &&
+					(branch === "*" || /^[A-Za-z0-9][A-Za-z0-9._/-]*(?:\/\*)?$/u.test(branch))) &&
+				checkCmdcheckFeaturePush(command, cwd, selected, featureEnvironment.env, owners, protectedBranches, featurePolicy.feature_push_gh);
+			if (execution && featureEnvironment) {
+				verdict = "allow";
+				commandClass = "feature-push";
+				return { verdict: "allow", class: "feature-push", environment: featureEnvironment, command: execution,
+					classifiedCommands: [execution] };
+			}
 		}
 		verdict = value.verdict;
 		commandClass = value.class;
