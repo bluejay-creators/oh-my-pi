@@ -1934,7 +1934,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	readonly approval = (args: unknown, ctx?: AgentToolContext): ToolApprovalDecision => this.#assessApproval(args, ctx);
 
-	#assessApproval(args: unknown, ctx?: AgentToolContext, permitControlled = true): ToolApprovalDecision {
+	#assessApproval(args: unknown, ctx?: AgentToolContext, permitControlled = true, environment?: CmdcheckEnvironment): ToolApprovalDecision {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
@@ -1955,7 +1955,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const compoundEnabled = !!shell && isPosixShell(shell);
 		const compoundSegments = compoundEnabled ? extractApprovalShellSegments(command) : null;
 		const base = input.cwd ? resolveToCwd(input.cwd, this.session.cwd) : this.session.cwd;
-		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const searchPath = environment?.path ?? this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		let checked: CmdcheckResult | undefined;
 		let checkedCommand = command;
 		let checkedCwd = base;
@@ -1971,7 +1971,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const physicalCwd = fs.realpathSync(resolveCommandCwd(prepared.cwd, this.session.cwd, prepared.hoistedShellCwd));
 				checkedCommand = prepared.command;
 				checkedCwd = physicalCwd;
-				checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd, undefined, toolCommands);
+				checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd, environment, toolCommands);
 			}
 		} catch {
 			// Virtual/missing/unresolvable directories cannot acquire checker authorization.
@@ -2831,7 +2831,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							toolCallId: options.toolCallId,
 						}).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
-						commands: this.#shellCommands(options.toolCommands, {
+						commands: options.controlledEnv ? undefined : this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
 							signal: runSignal,
@@ -3000,7 +3000,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
-		const checkerAdmitted = this.#checkerAdmissions.delete(JSON.stringify([rawCommand, cwd]));
+		const admissionKey = JSON.stringify([rawCommand, cwd]);
+		const admitted = this.#checkerAdmissions.get(admissionKey);
+		this.#checkerAdmissions.delete(admissionKey);
+		const checkerAdmitted = admitted !== undefined;
 		const prepared = this.#prepareCommand(rawCommand, cwd);
 		let command = prepared.command;
 		cwd = prepared.cwd;
@@ -3104,7 +3107,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		let commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
 		const finalInput = { command, cwd: commandCwd, name: rawName, pty, async: rawAsync, notify: rawNotify };
-		const approval = this.#assessApproval(finalInput, ctx, !changesPersistentBashState(rawCommand));
+		const approval = this.#assessApproval(finalInput, ctx, !changesPersistentBashState(rawCommand), admitted?.environment);
 		const finalAdmissionKey = JSON.stringify([command, commandCwd]);
 		const controlledAdmission = this.#checkerAdmissions.get(finalAdmissionKey);
 		this.#checkerAdmissions.delete(finalAdmissionKey);
@@ -3741,7 +3744,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
-					commands: this.#shellCommands(toolCommandNameList, {
+					commands: controlledEnv ? undefined : this.#shellCommands(toolCommandNameList, {
 						toolCallId,
 						signal,
 						context: ctx,

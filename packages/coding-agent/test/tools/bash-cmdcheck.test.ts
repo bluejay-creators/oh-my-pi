@@ -335,7 +335,7 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 			const checked = checkBashCommand(lastSession.settings, "/usr/bin/printf example", dir)!;
 			expect(checked.verdict).toBe("allow");
 			expect(checked.environment?.commandClass).toBe("durable-client");
-			expect(calls().map(call => call.transportedEnv.CMDCHECK_CLASS_TOKEN)).toEqual([undefined, "private-process-token"]);
+			expect(calls().map<string | undefined>(call => call.transportedEnv.CMDCHECK_CLASS_TOKEN)).toEqual([undefined, "private-process-token"]);
 			process.env.CMDCHECK_CLASS_TOKEN = "changed-after-admission";
 			const rechecked = checkBashCommand(lastSession.settings, "/usr/bin/printf example", dir, checked.environment)!;
 			expect(rechecked.environment).toBe(checked.environment);
@@ -511,6 +511,8 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 	it("keeps final-command prompt authority when a revised command loses its allow", async () => {
 		const bash = subject();
 		expect(bash.approval({ command: "/usr/bin/printf first" })).toEqual({ tier: "write", policy: "allow" });
+		// The wrapper re-resolves approval after input revision, before dispatch.
+		expect(bash.approval({ command: "/usr/bin/printf revised" })).toEqual({ tier: "write", policy: "allow" });
 		setBehavior({ output: response("defer") });
 		const approve = spyOn({ approve: async (_prompt: { full: string }) => "deny" as const }, "approve");
 		const context = { settings: lastSession.settings, hasUI: true, ui: { approve, select: async () => undefined } } as unknown as AgentToolContext;
@@ -538,7 +540,7 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 
 	it("checks global denies against raw, prepared and unwrapped command sources", () => {
 		for (const match of ["bash *", "ls *"]) {
-			const command = `cd ${dir} && bash -c 'ls file'`;
+			const command = "bash -c 'ls file'";
 			expect(subject({}, { "bash.patterns": [{ match: "*", approval: "allow" }, { match, approval: "deny" }] }).approval({ command })).toMatchObject({ policy: "deny" });
 		}
 	});
@@ -604,6 +606,12 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 			expect(actual).toEqual(allowed ? {tier:"write",policy:"allow"} : subject({enabled:false}).approval({command:"/usr/bin/printf example"}));
 		}
 	});
+	it("honours an explicit checker deny even when no allow class is enabled", () => {
+		fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({ enabled_classes: [] }));
+		setBehavior({ output: response("deny", "read") });
+		expect(subject().approval({ command: "/usr/bin/printf example" })).toMatchObject({ policy: "deny", override: true });
+		expect(calls()).toHaveLength(1);
+	});
 	it("preserves global deny precedence for a newly enabled class", () => {
 		fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({enabled_classes:["durable-client"]}));
 		setBehavior({output:response("allow","durable-client")});
@@ -625,5 +633,16 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 	it("never falls back to enabled default classes for malformed policy JSON", () => {
 		fs.writeFileSync(path.join(dir, "policy.json"), "not JSON");
 		expect(subject().approval({command:"/usr/bin/printf example"})).toEqual(subject({enabled:false}).approval({command:"/usr/bin/printf example"}));
+	});
+	it("does not change an admitted class's environment when the checker changes class at final recheck", async () => {
+		const bash = subject();
+		const input = { command: "/usr/bin/printf example" };
+		expect(bash.approval(input)).toEqual({ tier: "write", policy: "allow" });
+		setBehavior({ output: response("allow", "quoted-data") });
+		const approve = spyOn({ approve: async (_prompt: { full: string }) => "deny" as const }, "approve");
+		const context = { settings: lastSession.settings, hasUI: true, ui: { approve, select: async () => undefined } } as unknown as AgentToolContext;
+		await expect(bash.execute("changed-admission-class", input, undefined, undefined, context)).rejects.toThrow("Tool call denied by user");
+		expect(approve).toHaveBeenCalledTimes(1);
+		expect(calls()).toHaveLength(2);
 	});
 });

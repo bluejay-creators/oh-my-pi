@@ -79,8 +79,25 @@ describe("executeBash controlled environment", () => {
 		expect(controlledEnv).toEqual({ SELECTED: "allowed", PATH: "/selected/bin", TERM: "selected-term" });
 	});
 
+	it("keeps process loader and startup variables out of an actual external child", async () => {
+		const probe = path.join(cwd, "controlled-env-probe.mjs");
+		fs.writeFileSync(probe, `const names = ${JSON.stringify(Object.keys(poison))};
+process.stdout.write(JSON.stringify({
+  leaked: names.filter(name => Object.hasOwn(process.env, name)),
+  selected: process.env.SELECTED,
+}));`);
+		const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+		Object.assign(process.env, poison);
+		const result = await executeBash(`${quote(process.execPath)} ${quote(probe)}`, {
+			cwd, sessionKey, controlledEnv: Object.freeze({ PATH: "/usr/bin:/bin", SELECTED: "selected" }),
+			minimize: false, timeout: 5000,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(result.output)).toEqual({ leaked: [], selected: "selected" });
+	});
+
 	it("neither imports nor changes persistent aliases, functions, traps, variables, or hashes", async () => {
-		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({ shell: "bash", args: [], env: {} });
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({ shell: "bash", args: [], env: {}, prefix: undefined });
 		vi.spyOn(snapshots, "getOrCreateSnapshot").mockResolvedValue(null);
 		const persistent = { cwd, sessionKey, minimize: false, timeout: 5000 };
 		const seeded = await executeBash(

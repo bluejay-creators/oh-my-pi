@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { shellBuiltins } from "@oh-my-pi/pi-natives";
-import { resolveBashCmdcheckExecutable } from "../../src/tools/bash-cmdcheck-dispatch";
+import { resolveBashCmdcheckEnv, resolveBashCmdcheckExecutable } from "../../src/tools/bash-cmdcheck-dispatch";
 
 const enabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "0", PI_DISABLE_UUTILS_DESTRUCTIVE: "0",
 	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0" }, false);
@@ -127,10 +127,37 @@ describe("command checker SelfShell syntax-only identity", () => {
 	}
 	it("does not label an absolute interpreter native", () => {
 		for (const interpreter of ["/bin/bash", "/bin/sh"]) {
-			for (const args of [["-n", "script"], ["-c", "ls"]]) {
-				expect(resolveBashCmdcheckExecutable([interpreter, ...args], "/", searchPath, enabled))
-					.toBe(fs.realpathSync(interpreter));
-			}
+			expect(resolveBashCmdcheckExecutable([interpreter, "-n", "script"], "/", searchPath, enabled))
+				.toBe(fs.realpathSync(interpreter));
+			expect(resolveBashCmdcheckExecutable([interpreter, "-c", "ls"], "/", searchPath, enabled)).toBeUndefined();
 		}
+	});
+});
+
+describe("command checker literal external env wrapper dispatch", () => {
+	const environment = { path: searchPath, env: { PATH: searchPath }, builtins: enabled };
+	it("binds only the external inner executable and preserves its exact source for denies", () => {
+		const argv = ["env", "-u", "IGNORE", "LANG=C", "/usr/bin/printf", "%s", "literal with spaces"];
+		const source = "env -u IGNORE LANG=C /usr/bin/printf '%s' 'literal with spaces'";
+		expect(resolveBashCmdcheckEnv(argv, source, "/", environment)).toEqual({
+			argv: argv.slice(4), resolvedExecutable: fs.realpathSync("/usr/bin/printf"),
+			innerCommand: "/usr/bin/printf '%s' 'literal with spaces'",
+		});
+	});
+	it("also proves a trusted absolute outer env without assuming it is native", () => {
+		const argv = ["/usr/bin/env", "LANG=C", "/usr/bin/printf", "value"];
+		expect(resolveBashCmdcheckEnv(argv, argv.join(" "), "/", { ...environment, builtins: [] }))
+			.toMatchObject({ argv: argv.slice(2), resolvedExecutable: fs.realpathSync("/usr/bin/printf") });
+	});
+	for (const argv of [["env"], ["env", "-i", "/usr/bin/printf"], ["env", "-u"], ["env", "-u", "BAD-NAME", "/usr/bin/printf"],
+		["env", "--unset=KEY", "/usr/bin/printf"], ["env", "-S", "printf value"], ["env", "LANG=C"],
+		["env", "echo", "value"], ["env", "git", "status"], ["env", "bash", "-c", "ls"]]) {
+		it(`defers unsupported or native/reserved inner argv ${argv.join(" ")}`, () => {
+			expect(resolveBashCmdcheckEnv(argv, argv.join(" "), "/", environment)).toBeUndefined();
+		});
+	}
+	it("does not assume a disabled outer env is native", () => {
+		expect(resolveBashCmdcheckEnv(["env", "/usr/bin/printf", "value"], "env /usr/bin/printf value", "/",
+			{ ...environment, builtins: [] })).toBeUndefined();
 	});
 });

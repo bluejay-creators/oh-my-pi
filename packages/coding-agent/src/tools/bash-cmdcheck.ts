@@ -120,10 +120,14 @@ export function checkBashCommand(settings: Settings, command: string, cwd: strin
 		return undefined;
 	}
 	const deadline = started + timeoutMs(config);
-	if (environment) return checkWithEnvironment(settings, command, cwd, environment, toolCommands, deadline);
+	if (environment) {
+		const result = checkWithEnvironment(settings, command, cwd, environment, toolCommands, deadline);
+		return result?.verdict === "allow" && environment.commandClass !== undefined && result.class !== environment.commandClass
+			? undefined : result;
+	}
 	const classes = getBashCmdcheckEnabledClasses(settings);
 	let attempted = false;
-	for (const commandClass of classes) {
+	for (const commandClass of classes.length ? classes : [undefined]) {
 		if (performance.now() >= deadline) break;
 		const selected = getBashCmdcheckControlledEnvironment(settings, commandClass);
 		if (!selected) continue;
