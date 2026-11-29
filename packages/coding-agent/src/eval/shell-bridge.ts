@@ -1,10 +1,9 @@
 /**
  * Host-side handler for the eval `sh` helper.
  *
- * Runs one command on the embedded bash engine ({@link executeBash}) directly
- * instead of through the `bash` tool, so a cell blocks until the command
- * exits: no auto-backgrounding, async jobs, output minimizing, or model-facing
- * notices. The cell's deadline and abort signal bound the run. Commands share
+ * Uses the mounted `bash` tool's approval and final command-checker admission,
+ * then runs on the embedded engine without auto-backgrounding or output minimizing.
+ * A cell blocks until the command exits. Its deadline and abort signal bound the run. Commands share
  * one persistent shell per agent session (separate from the `bash` tool's):
  * variables and functions carry over, but each command starts in the session
  * cwd or its own `cwd`.
@@ -12,6 +11,7 @@
  * under its tool name.
  */
 import { ToolError } from "../tools/tool-errors";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -22,7 +22,6 @@ import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { resolveToCwd } from "../tools/path-utils";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -39,6 +38,17 @@ export interface EvalShellBridgeOptions {
 	parentToolCallId?: string;
 	emitStatus?: (event: JsStatusEvent) => void;
 }
+
+/** Host-only execution continuation, consumed by BashTool after its normal approval path. */
+export const EVAL_SHELL_EXECUTION = Symbol("eval-shell-execution");
+export type EvalShellExecutionContext = AgentToolContext & {
+	[EVAL_SHELL_EXECUTION]?: (execution: {
+		command: string;
+		cwd: string;
+		controlledEnv?: Readonly<Record<string, string>>;
+		timeout?: number;
+	}) => Promise<void>;
+};
 
 /** A finished `sh` command; the kernel helper raises `ShellError` unless `exitCode` is 0. */
 export interface EvalShellResult {
@@ -62,6 +72,34 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
+	const { session, signal } = options;
+	const bash = session.getToolForEvalBridge?.("bash");
+	if (!bash) throw new ToolError("sh() requires the enabled bash tool");
+	// Only the native continuation can return synchronous shell output. Reject replacements
+	// before calling them: discovering an unsupported route after execute could follow a mutation.
+	if (!(EVAL_SHELL_EXECUTION in bash) || bash[EVAL_SHELL_EXECUTION] !== true) {
+		throw new ToolError("The mounted bash tool does not support sh() execution");
+	}
+	let result: EvalShellResult | undefined;
+	// Non-loop sessions can omit loop metadata; the wrapper accepts that same lightweight context.
+	const context = {
+		...session.getToolContext?.(),
+		programmatic: true,
+		parentToolCallId: options.parentToolCallId,
+		[EVAL_SHELL_EXECUTION]: async execution => {
+			result = await executeEvalShell(execution, execution.timeout, options);
+		},
+	} as EvalShellExecutionContext;
+	await bash.execute(`sh-${crypto.randomUUID()}`, { command, cwd, timeout }, signal, undefined, context);
+	if (!result) throw new ToolError("The mounted bash tool does not support sh() execution");
+	return result;
+}
+
+async function executeEvalShell(
+	{ command, cwd, controlledEnv }: { command: string; cwd: string; controlledEnv?: Readonly<Record<string, string>> },
+	timeout: number | undefined,
+	options: EvalShellBridgeOptions,
+): Promise<EvalShellResult> {
 	const { session, signal } = options;
 	const sessionId = session.getSessionId?.() ?? undefined;
 	const chunks: string[] = [];
@@ -94,7 +132,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 					}),
 				};
 	const result = await executeBash(command, {
-		cwd: cwd ? resolveToCwd(cwd, session.cwd) : session.cwd,
+		cwd,
+		controlledEnv,
 		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,
@@ -114,7 +153,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 				(change => session.recordFileChange?.({ tool: "eval", ...shellChangeSnapshots(change) })),
 		}).shellFilesystem(),
 		speech: sessionShellSpeech(session),
-		commands,
+		commands: controlledEnv ? undefined : commands,
 		// The sink's inline window is a bounded preview; collect the whole stream instead.
 		chunkThrottleMs: 0,
 		onChunk: chunk => {

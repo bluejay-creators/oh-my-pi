@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Eval's Python and JavaScript `sh()` helpers (including tagged templates) now use the mounted bash tool's approval gate and final checker admission. Allowed commands retain synchronous execution; checker grants retain their frozen controlled environment. Disabled bash, unsupported replacements and tool-only `apply_patch` dispatch fail before execution. Direct subprocess APIs and package-install magics remain outside this helper gate.
 - Bash approvals keep flags and quoted data command-local, explicitly gate grouped/negated Git and Marut targets and wrappers, and limit safe-target exceptions to literal top-level commands with only success-only `cd … &&` prefixes and harmless output redirections.
 - Git approval target lookup now resolves physical repository identity and rejects parent traversal after symlinks. Marut profile names and registry boot seeds no longer bypass configured write prompts.
 - Bash approvals preserve the complete e540 decision floor per command, including mode-dependent critical overrides and unmatched exec tiers. One semantic exception cannot authorize another unmatched command; captain additions require an explicit review identity bound to the exact written rule.

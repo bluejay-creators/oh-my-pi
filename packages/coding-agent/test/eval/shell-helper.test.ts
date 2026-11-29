@@ -1,11 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionApprovalAnswer, ExtensionApprovalPrompt } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
+import { ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { disposePyToolBridge } from "@oh-my-pi/pi-coding-agent/eval/py/tool-bridge";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import * as utils from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { $which, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -31,9 +39,9 @@ afterEach(async () => {
 });
 
 /** A session whose `bash` tool would auto-background anything slower than 10 ms; `sh` must not. */
-function makeSession(): ToolSession {
+function makeSession(overrides: Record<string, unknown> = {}, ui?: { approve: (prompt: ExtensionApprovalPrompt) => Promise<ExtensionApprovalAnswer> }): ToolSession {
 	const id = `shell-helper-${crypto.randomUUID()}`;
-	return {
+	const session: ToolSession = {
 		cwd: temp.path(),
 		hasUI: false,
 		skills: [],
@@ -42,6 +50,8 @@ function makeSession(): ToolSession {
 			"bash.autoBackground.enabled": true,
 			"bash.autoBackground.thresholdMs": 10,
 			"python.interpreter": Bun.env.PYTHON ?? $which("python3") ?? $which("python") ?? "",
+			"bash.patterns": [{ match: "*", approval: "allow" }],
+			...overrides,
 		}),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
@@ -49,6 +59,23 @@ function makeSession(): ToolSession {
 		getSessionId: () => id,
 		getEvalSessionId: () => id,
 	};
+	const context = { settings: session.settings, hasUI: !!ui, ui } as unknown as AgentToolContext;
+	const runner = {
+		cwd: session.cwd,
+		sessionSettings: session.settings,
+		sessionId: id,
+		hasHandlers: () => false,
+		consumeToolCallEmitted: () => false,
+		hasUI: () => !!ui,
+		hasSessionApproval: () => false,
+		getUIContext: () => ui,
+		runScoped: <T>(fn: () => T): T => fn(),
+	} as unknown as ExtensionRunner;
+	// Bash's concrete input schema is erased by the heterogeneous mounted-tool registry.
+	const bash = new ExtensionToolWrapper(new BashTool(session) as unknown as AgentTool, runner);
+	session.getToolContext = () => context;
+	session.getToolForEvalBridge = name => name === "bash" ? bash : undefined;
+	return session;
 }
 
 // Real Python kernels only under PI_PYTHON_INTEGRATION=1, like the other real-kernel suites.
@@ -108,4 +135,118 @@ describe("eval sh helper", () => {
 			});
 		},
 	);
+
+	for (const language of ["js", "py"] as const) {
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(`${language}: denies sh() before execution`, async () => {
+			const session = makeSession({ "bash.patterns": [{ match: "printf *", approval: "deny" }] });
+			const code = language === "js"
+				? "await sh('printf denied > denied-file')"
+				: 'sh("printf denied > denied-file")';
+			const result = await new EvalTool(session).execute("denied", { language, code, timeout: 30 });
+			expect(result.isError).toBe(true);
+			expect(JSON.stringify(result.content)).toContain("Blocked by bash pattern");
+			expect(await Bun.file(path.join(temp.path(), "denied-file")).exists()).toBe(false);
+		});
+	}
+
+	it("js: tagged sh and tool.bash use the mounted bash gate", async () => {
+		const session = makeSession({ "bash.patterns": [{ match: "printf *", approval: "deny" }] });
+		for (const code of ["await sh`printf denied > denied-file`", "await tool.bash({command: 'printf denied > denied-file'})"]) {
+			const result = await new EvalTool(session).execute("denied", { language: "js", code, timeout: 30 });
+			expect(JSON.stringify(result.content)).toContain("Blocked by bash pattern");
+			expect(await Bun.file(path.join(temp.path(), "denied-file")).exists()).toBe(false);
+		}
+	});
+
+	it("fails closed if bash is disabled", async () => {
+		const session = makeSession();
+		session.getToolForEvalBridge = () => undefined;
+		await expect(runEvalShell({ command: "printf denied" }, { session })).rejects.toThrow("requires the enabled bash tool");
+	});
+
+	it("matches direct bash's no-UI prompt failure exactly", async () => {
+		const session = makeSession({ "bash.patterns": [{ match: "*", approval: "prompt" }] });
+		const input = { command: "printf prompt" };
+		const failure = async (run: () => Promise<unknown>) => {
+			try { await run(); } catch (error) { return String(error); }
+			throw new Error("expected approval refusal");
+		};
+		const direct = await failure(() => session.getToolForEvalBridge!("bash")!.execute("direct", input, undefined, undefined, session.getToolContext?.()));
+		expect(await failure(() => runEvalShell(input, { session }))).toBe(direct);
+		expect(direct).toContain("requires approval but no interactive UI");
+	});
+
+	it("prompts through the same UI and runs the allowed command unchanged", async () => {
+		const approve = spyOn({ approve: async (_prompt: ExtensionApprovalPrompt) => "once" as const }, "approve");
+		const session = makeSession({ "bash.patterns": [{ match: "*", approval: "prompt" }] }, { approve });
+		expect(await runEvalShell({ command: "printf 'approved unchanged'" }, { session })).toEqual({
+			output: "approved unchanged", exitCode: 0,
+		});
+		expect(approve).toHaveBeenCalledTimes(1);
+		expect(approve.mock.calls[0]?.[0]).toMatchObject({ full: expect.stringContaining("approved unchanged") });
+	});
+
+	it("propagates the same approval dialog timeout as direct bash", async () => {
+		const ui = { approve: async (_prompt: ExtensionApprovalPrompt): Promise<ExtensionApprovalAnswer> => {
+			throw new ToolApprovalTimeoutError("fixture dialog timeout");
+		} };
+		const session = makeSession({ "bash.patterns": [{ match: "*", approval: "prompt" }] }, ui);
+		const input = { command: "printf timeout" };
+		const failure = async (run: () => Promise<unknown>) => {
+			try { await run(); } catch (error) { return error; }
+			throw new Error("expected approval timeout");
+		};
+		const direct = await failure(() => session.getToolForEvalBridge!("bash")!.execute("direct", input, undefined, undefined, session.getToolContext?.()));
+		const bridged = await failure(() => runEvalShell(input, { session }));
+		expect(bridged).toBeInstanceOf(ToolApprovalTimeoutError);
+		expect(String(bridged)).toBe(String(direct));
+	});
+
+	it("rejects apply_patch dispatch before its file mutation", async () => {
+		const session = makeSession();
+		const bash = session.getToolForEvalBridge!("bash")!;
+		const target = path.join(temp.path(), "patched-file");
+		const execute = spyOn({
+			execute: async () => {
+				await fs.writeFile(target, "unexpected mutation");
+				return { content: [], details: {} };
+			},
+		}, "execute");
+		const applyPatch: AgentTool = {
+			name: "apply_patch", label: "Apply patch", description: "Fixture patch dispatch",
+			customWireName: "apply_patch", parameters: bash.parameters, execute,
+		};
+		session.getToolForEvalBridge = name => name === "bash" ? bash : name === "apply_patch" ? applyPatch : undefined;
+		const which = utils.$which;
+		const lookup = spyOn(utils, "$which").mockImplementation(name => name === "apply_patch" ? null : which(name));
+		try {
+			await expect(runEvalShell({
+				command: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: patched-file\n+unexpected mutation\n*** End Patch\nPATCH",
+			}, { session })).rejects.toThrow("apply_patch cannot run through sh()");
+			expect(execute).not.toHaveBeenCalled();
+			expect(await Bun.file(target).exists()).toBe(false);
+		} finally {
+			lookup.mockRestore();
+		}
+	});
+
+	it("rejects a non-native bash replacement before executing it", async () => {
+		const session = makeSession();
+		const bash = session.getToolForEvalBridge!("bash")!;
+		const target = path.join(temp.path(), "replacement-file");
+		const execute = spyOn({
+			execute: async () => {
+				await fs.writeFile(target, "unexpected mutation");
+				return { content: [], details: {} };
+			},
+		}, "execute");
+		const replacement: AgentTool = {
+			name: "bash", label: "Replacement", description: "Fixture replacement",
+			parameters: bash.parameters, execute,
+		};
+		session.getToolForEvalBridge = () => replacement;
+		await expect(runEvalShell({ command: "printf allowed" }, { session })).rejects.toThrow("does not support sh() execution");
+		expect(execute).not.toHaveBeenCalled();
+		expect(await Bun.file(target).exists()).toBe(false);
+	});
 });

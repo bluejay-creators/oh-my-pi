@@ -9,10 +9,14 @@ import { resolveApproval } from "../../src/tools/approval";
 import type { ToolSession } from "../../src/tools";
 import * as checkerTrust from "../../src/tools/bash-cmdcheck-trust";
 import { checkBashCommand, getBashCmdcheckControlledEnvironment } from "../../src/tools/bash-cmdcheck";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as checkerModule from "../../src/tools/bash-cmdcheck";
 
 import { releaseShellSessions } from "../../src/exec/bash-executor";
+import * as executor from "../../src/exec/bash-executor";
+import { runEvalShell } from "../../src/eval/shell-bridge";
+import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 const BUN = process.execPath;
 const response = (verdict = "allow", commandClass = "read") => ({ version: 1, verdict, class: commandClass, reason: "fixture", segments: [] });
 
@@ -372,6 +376,38 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		} finally {
 			if (saved === undefined) delete process.env.CMDCHECK_CLASS_TOKEN;
 			else process.env.CMDCHECK_CLASS_TOKEN = saved;
+		}
+	});
+
+	it("executes eval sh() checker reads through the same final controlled admission", async () => {
+		const bash = subject();
+		const runner = {
+			cwd: dir,
+			sessionSettings: lastSession.settings,
+			sessionId: dir,
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			hasUI: () => false,
+			hasSessionApproval: () => false,
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		// Match the schema-erased mounted-tool registry.
+		const wrapped = new ExtensionToolWrapper(bash as unknown as AgentTool, runner);
+		lastSession.getToolForEvalBridge = name => name === "bash" ? wrapped : undefined;
+		lastSession.getToolContext = () => ({ settings: lastSession.settings }) as AgentToolContext;
+		const execute = spyOn(executor, "executeBash");
+		try {
+			const result = await runEvalShell({ command: "/usr/bin/printf checked" }, { session: lastSession });
+			expect(result).toEqual({ output: "checked", exitCode: 0 });
+			expect(execute).toHaveBeenCalledTimes(1);
+			expect(execute.mock.calls[0]?.[1]).toMatchObject({
+				cwd: dir,
+				controlledEnv: getBashCmdcheckControlledEnvironment(lastSession.settings, "read")!.env,
+			});
+			expect(execute.mock.calls[0]?.[1]?.commands).toBeUndefined();
+			expect(calls().length).toBeGreaterThanOrEqual(3);
+		} finally {
+			execute.mockRestore();
 		}
 	});
 

@@ -1,3 +1,4 @@
+import { EVAL_SHELL_EXECUTION, type EvalShellExecutionContext } from "../eval/shell-bridge";
 import {
 	type BashToolDetails,
 	formatBackgroundNotice,
@@ -1932,6 +1933,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
+	/** Forwarded by tool wrappers; replacements without the native continuation must fail before execution. */
+	readonly [EVAL_SHELL_EXECUTION] = true;
+
 	readonly approval = (args: unknown, ctx?: AgentToolContext): ToolApprovalDecision => this.#assessApproval(args, ctx);
 
 	#assessApproval(args: unknown, ctx?: AgentToolContext, permitControlled = true, environment?: CmdcheckEnvironment): ToolApprovalDecision {
@@ -3084,6 +3088,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (shellPatch !== undefined && !$which("apply_patch")) {
 			const applyPatch = this.session.getToolForEvalBridge?.("apply_patch");
 			if (applyPatch?.customWireName === "apply_patch") {
+				if ((ctx as EvalShellExecutionContext | undefined)?.[EVAL_SHELL_EXECUTION]) {
+					throw new ToolError("apply_patch cannot run through sh(); call the apply_patch tool directly.");
+				}
 				if (shellPatch === null) {
 					throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
 				}
@@ -3164,6 +3171,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (!cwdStat.isDirectory()) {
 				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
 			}
+		}
+
+		// Eval keeps its synchronous persistent shell, but only after the mounted tool's
+		// wrapper and this final checker admission have authorized the actual execution.
+		const evalShell = (ctx as EvalShellExecutionContext | undefined)?.[EVAL_SHELL_EXECUTION];
+		if (evalShell) {
+			await evalShell({ command, cwd: commandCwd, controlledEnv, timeout: rawTimeout });
+			return { content: [], details: {} };
 		}
 
 		if (name !== undefined) {

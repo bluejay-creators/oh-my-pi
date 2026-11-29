@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:t
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClients from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -292,6 +292,8 @@ describe("bash internal URLs outside the embedded shell", () => {
 	);
 
 	it("hands an eval sh() external the files its URL arguments alias", async () => {
+		// Match the schema-erased mounted-tool registry.
+		session.getToolForEvalBridge = name => name === "bash" ? new BashTool(session) as unknown as AgentTool : undefined;
 		const result = await runEvalShell(
 			{
 				command: `BODY=local://data.txt '${process.execPath}' '${argvScript}' --body-file=local://data.txt`,
