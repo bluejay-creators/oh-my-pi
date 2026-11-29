@@ -8,6 +8,7 @@ import type { DaemonClient, DaemonOp } from "@oh-my-pi/pi-coding-agent/daemon/pr
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
+import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 
 const MARKER = "omp-bash-cd-root-marker";
 const FILESYSTEM_ROOT = path.resolve("/");
@@ -107,6 +108,11 @@ describe("bash leading cd filesystem root", () => {
 			policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
 			supervised: true,
 		};
+		const execute = spyOn(bashExecutor, "executeBash");
+		const session = sessionFor(workspace);
+		const global = spyOn(session.settings, "getGlobalSettings").mockReturnValue({
+			bash: { cmdcheck: { enabled: true, path: "/unneeded-service-checker", policy: "/unneeded" } },
+		});
 		const client = spyOn(daemonClients, "daemonClient").mockResolvedValue({
 			onCompletion: () => () => {},
 			onNotify: () => () => {},
@@ -120,7 +126,7 @@ describe("bash leading cd filesystem root", () => {
 			},
 		} as unknown as DaemonClient);
 		try {
-			const result = await new BashTool(sessionFor(workspace)).execute("cd-root-service", {
+			const result = await new BashTool(session).execute("cd-root-service", {
 				command: "cd / && pwd",
 				name: "cdroot",
 			});
@@ -130,7 +136,14 @@ describe("bash leading cd filesystem root", () => {
 			expect(result.isError).toBeUndefined();
 			expect(path.resolve(start.proc.cwd)).toBe(FILESYSTEM_ROOT);
 			expect(start.proc.args.at(-1)).toBe("pwd");
+			const capture = execute.mock.calls.find(([command]) => command.includes("omp-shell-env-"));
+			expect(capture).toBeDefined();
+			expect(capture?.[0]).not.toContain("set +o");
+			expect(capture?.[0]).not.toContain("trap -p");
+			expect(capture?.[1]?.env).toBeUndefined();
 		} finally {
+			execute.mockRestore();
+			global.mockRestore();
 			client.mockRestore();
 		}
 	});

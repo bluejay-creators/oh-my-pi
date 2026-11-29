@@ -68,7 +68,7 @@ import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { checkBashInterception } from "./bash-interceptor";
-import { checkBashCommand, getBashCmdcheckEnvironment, recordBashCmdcheckEnvironment, type CmdcheckResult } from "./bash-cmdcheck";
+import { checkBashCommand, getBashCmdcheckEnvironment, invalidateBashCmdcheckEnvironment, refreshBashCmdcheckEnvironment, type CmdcheckResult } from "./bash-cmdcheck";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { resolveEvalBackends } from "./eval-backends";
@@ -1935,6 +1935,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
+		const admissionKey = JSON.stringify([command, input.cwd]);
+		this.#checkerAdmissions.delete(admissionKey);
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
 		const cwdCommand = input.cwd ? command : (extractLeadingCdTarget(command)?.rest ?? command);
 		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
@@ -1967,7 +1969,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				checkedCommand = prepared.command;
 				checkedCwd = physicalCwd;
 				checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd,
-					getBashCmdcheckEnvironment(this.session, physicalCwd));
+					getBashCmdcheckEnvironment(this.session, physicalCwd), toolCommands);
 			}
 		} catch {
 			// Virtual/missing/unresolvable directories cannot acquire checker authorization.
@@ -1980,8 +1982,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// All operator denies win, even behind an earlier allow/prompt or a
 			// semantic exception in the existing engine. Project rules cannot grant.
 			const denies = authority.rules.filter(rule => rule.approval === "deny");
-			for (const source of command === checkedCommand && base === checkedCwd
-				? [{ command, cwd: base }] : [{ command, cwd: base }, { command: checkedCommand, cwd: checkedCwd }]) {
+			const denySources = command === checkedCommand && base === checkedCwd
+				? [{ command, cwd: base }] : [{ command, cwd: base }, { command: checkedCommand, cwd: checkedCwd }];
+			for (const classified of checked.classifiedCommands ?? []) {
+				if (classified !== command && classified !== checkedCommand) denySources.push({ command: classified, cwd: checkedCwd });
+			}
+			for (const source of denySources) {
 				if (!denies.length) break;
 				const parsed = compoundEnabled ? extractApprovalShellSegments(source.command) : null;
 				const denySegments = ordinaryEnvApprovalSegments(
@@ -1997,7 +2003,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return { tier: "exec", override: true, policy: "deny", reason: `Blocked by bash pattern: ${deny.match}` };
 				}
 			}
-			const admissionKey = JSON.stringify([command, input.cwd]);
 			this.#checkerAdmissions.add(admissionKey);
 			return { tier: "write", policy: "allow" };
 		}
@@ -2305,26 +2310,37 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		sessionId: string | undefined,
 		cwd: string,
 		signal: AbortSignal | undefined,
+		options: { forChecker?: boolean; timeoutMs?: number } = {},
 	): Promise<{ env: Record<string, string>; script: string }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
+		const proofPath = options.forChecker ? `${dumpPath}.proof` : undefined;
+		const privateFiles = proofPath ? [dumpPath, scriptPath, proofPath] : [dumpPath, scriptPath];
 		const quote = (file: string): string => `'${file.replaceAll("'", `'\\''`)}'`;
 		try {
 			const sessionKey = sessionId ?? "";
-			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; enable -p; enable -np; } > ${quote(scriptPath)} 2>/dev/null`;
+			await Promise.all(privateFiles.map(file => fs.promises.writeFile(file, "", { flag: "wx", mode: 0o600 })));
+			// Private option/trap proof is never replayed as a service/PTY startup script.
+			const handoff = `{ shopt -p expand_aliases${options.forChecker ? " || :" : ""}; declare -f; alias -p; enable -p; enable -np; } > ${quote(scriptPath)} 2>/dev/null`;
+			const dump = proofPath
+				? `env -0 > ${quote(dumpPath)} && { { set +o; shopt -p || :; trap -p; declare -p preexec_functions chpwd_functions precmd_functions periodic_functions zshexit_functions zshaddhistory_functions 2>/dev/null || :; } > ${quote(proofPath)}; ${handoff}; } 2>/dev/null`
+				: `env -0 > ${quote(dumpPath)} && ${handoff}`;
 			const result = await executeBash(dump, {
 				cwd,
 				// The same shell options as the session's calls, so the copy is of that session's shell.
 				sessionKey: `${sessionKey}:async:service-env:${crypto.randomUUID()}`,
 				seedSessionKey: sessionKey,
+				env: options.forChecker ? { PS4: "" } : undefined,
 				minimize: !nativeShapingOff(this.session),
 				gitGuard: cfgBashGitGuard.get(this.session.settings),
 				ovnfs: ovnfsCommand(this.session.settings),
-				timeout: 10_000,
+				timeout: options.timeoutMs ?? 10_000,
 				signal,
 			});
-			if (result.exitCode !== 0) throw new Error(result.output || `env exited ${result.exitCode}`);
-			const [dumped, script] = await Promise.all([Bun.file(dumpPath).text(), Bun.file(scriptPath).text()]);
+			if (result.exitCode !== 0) throw new Error("Session shell state capture failed");
+			const [dumped, script, proof] = await Promise.all([
+				Bun.file(dumpPath).text(), Bun.file(scriptPath).text(), proofPath ? Bun.file(proofPath).text() : "",
+			]);
 			const env: Record<string, string> = {};
 			for (const entry of dumped.split("\0")) {
 				const eq = entry.indexOf("=");
@@ -2333,17 +2349,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (key === "PWD" || key === "OLDPWD" || key === "SHLVL" || key === "_") continue;
 				env[key] = entry.slice(eq + 1);
 			}
-			recordBashCmdcheckEnvironment(this.session, cwd, env, script, { sessionId });
-			return { env, script };
+			return { env, script: proof + script };
 		} catch (error) {
+			if (options.forChecker) throw error;
 			logger.warn("Could not read the session shell's state for a shell process", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-			recordBashCmdcheckEnvironment(this.session, cwd);
 			return { env: {}, script: "" };
 		} finally {
-			await Promise.all([fs.promises.rm(dumpPath, { force: true }), fs.promises.rm(scriptPath, { force: true })]);
+			await Promise.all(privateFiles.map(file => fs.promises.rm(file, { force: true })));
 		}
+	}
+
+	#refreshCmdcheckSeed(sessionId: string | undefined, cwd: string): void {
+		refreshBashCmdcheckEnvironment(this.session, cwd, sessionId, signal =>
+			this.#sessionSeed(sessionId, cwd, signal, { forChecker: true, timeoutMs: 500 }));
 	}
 
 	/**
@@ -2788,6 +2808,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const wallTimeStart = performance.now();
 				try {
+					if (options.foreground) invalidateBashCmdcheckEnvironment(this.session, options.sessionId);
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
@@ -2855,6 +2876,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						outputTap.close();
 						// The result that follows carries the job's last output, matches included.
 						notifier?.stop();
+						this.#refreshCmdcheckSeed(options.sessionId, options.commandCwd);
 					});
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
@@ -3677,6 +3699,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					})
 			: undefined;
+		if (!interactiveUi) invalidateBashCmdcheckEnvironment(this.session, sessionId);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,
@@ -3734,7 +3757,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								}
 							: undefined,
 					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
-				});
+				}).finally(() => this.#refreshCmdcheckSeed(sessionId, commandCwd));
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

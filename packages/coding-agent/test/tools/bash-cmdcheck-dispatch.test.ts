@@ -99,4 +99,26 @@ describe("command checker native dispatch identity", () => {
 			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
 		}
 	});
+	for (const argv of [["cd", "sub"], ["cd", "/tmp"], ["set", "-euo", "pipefail"], ["set", "-e", "-o", "nounset"],
+		["command", "-v", "ls", "git"], ["type", "ls"], ["which", "git"],
+		["cut", "-f", "1,2-4,5-", "-d", ":", "-s"], ["cut", "-c1-2"], ["cut", "-f1", "-d\u{10348}"],
+		["tr", "-d", "\\n"], ["tr", "-cs", "a-z", "_"], ["tr", "--", "a", "b"],
+		["uniq", "-cdui"], ["uniq", "--"], ["tail", "-n0"], ["tail", "-n", "18446744073709551615"]]) {
+		it(`binds audited state/lookup/stdin form ${argv.join(" ")}`, () => {
+			expect(resolveBashCmdcheckExecutable(argv, undefined, undefined, enabled)).toBe(`omp-builtin:${argv[0]}`);
+		});
+	}
+	for (const argv of [["cd"], ["cd", "-"], ["cd", "--", "sub"], ["cd", ""], ["set"], ["set", "+e"],
+		["set", "-x"], ["set", "-o"], ["set", "-o", "extglob"], ["set", "--", "args"],
+		["command", "-V", "ls"], ["command", "-v", "../ls"], ["type", "-a", "ls"], ["which", "-a", "git"],
+		["cut", "-c0"], ["cut", "-c2-1"], ["cut", "-c18446744073709551616"], ["cut", "-c1", "-f1"],
+		["cut", "-s", "-c1"], ["cut", "-f1", "-d", ""], ["cut", "-f1", "-d", "ab"], ["cut", "-f1", "-d", "\n"],
+		["cut", "-c1", "file"], ["tr", "-d", "a", "b"], ["tr", "-t", "a", "b"], ["tr", "", "b"],
+		["uniq", "--count"], ["uniq", "-cc"], ["uniq", "input", "output"], ["tail"], ["tail", "-f"],
+		["tail", "--lines=1"], ["tail", "-n+1"], ["tail", "-n18446744073709551616"], ["tail", "-n1", "file"],
+		["sort"], ["sort", "-n"], ["/bin/bash", "-c", "ls"], ["/bin/sh", "-ec", "ls"]]) {
+		it(`defers unaudited state/filter/shell form ${argv.join(" ")}`, () => {
+			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
+		});
+	}
 });

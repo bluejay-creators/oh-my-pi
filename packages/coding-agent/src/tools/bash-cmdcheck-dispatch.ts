@@ -8,7 +8,7 @@ const extraNames = new Set(shellBuiltins({
 	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0",
 }));
 const reservedNames = new Set(shellReservedCommandNames());
-const intrinsicNames = ["echo", "pwd", "printf"];
+const intrinsicNames = ["echo", "pwd", "printf", "cd", "set", "command", "type"];
 
 const fileBuiltinFlags: Record<string, { short: string; long: readonly string[] }> = {
 	cat: { short: "AbeEnstTuv", long: ["--show-all", "--number-nonblank", "--show-ends", "--number",
@@ -26,6 +26,57 @@ function unsignedCount(value: string | undefined): boolean {
 	return digits < 20 || (digits === 20 && value.slice(start) <= "18446744073709551615");
 }
 
+function positiveCount(value: string): boolean {
+	return unsignedCount(value) && /[1-9]/u.test(value);
+}
+
+function cutList(value: string): boolean {
+	return value.split(",").every(part => {
+		const range = part.split("-");
+		if (range.length === 1) return positiveCount(part);
+		if (range.length !== 2 || (!range[0] && !range[1])) return false;
+		const [low, high] = range;
+		if ((low && !positiveCount(low)) || (high && !positiveCount(high))) return false;
+		if (!low || !high) return true;
+		const a = low.replace(/^0+/u, ""), b = high.replace(/^0+/u, "");
+		return a.length < b.length || (a.length === b.length && a <= b);
+	});
+}
+
+/** Stdin-only native filters: no path operands, output paths, or spill-to-disk sort. */
+function stdinFilterArgv(argv: readonly string[]): boolean {
+	const name = argv[0]!;
+	const operands: string[] = [];
+	const seen = new Set<string>();
+	let options = true;
+	for (let index = 1; index < argv.length; index++) {
+		const arg = argv[index]!;
+		if (options && arg === "--") { options = false; continue; }
+		if (!options || arg === "-" || !arg.startsWith("-")) { operands.push(arg); continue; }
+		if (arg.startsWith("--")) return false;
+		for (let letter = 1; letter < arg.length; letter++) {
+			const flag = arg[letter]!;
+			if (name === "tr" ? "dsc".includes(flag) : name === "uniq" ? "cdui".includes(flag) : name === "cut" && flag === "s") {
+				// Uniq's clap parser does not override repeated flags; it may fall through to PATH.
+				if (name === "uniq" && seen.has(flag)) return false;
+				seen.add(flag); continue;
+			}
+			if (!(name === "tail" && flag === "n") && !(name === "cut" && "cfd".includes(flag))) return false;
+			const value = letter + 1 < arg.length ? arg.slice(letter + 1) : argv[++index];
+			if (value === undefined || (name === "tail" ? !unsignedCount(value) : flag === "d"
+				? [...value].length !== 1 || /[\0\n\uD800-\uDFFF]/u.test(value) : !cutList(value))) return false;
+			seen.add(flag);
+			break;
+		}
+	}
+	if (name === "tr") return operands.every(value => value.length > 0) &&
+		(seen.has("d") ? operands.length === (seen.has("s") ? 2 : 1)
+			: seen.has("s") ? operands.length === 1 || operands.length === 2 : operands.length === 2);
+	if (operands.length) return false;
+	if (name === "tail") return seen.has("n");
+	if (name === "cut") return seen.has("c") !== seen.has("f") && (!(seen.has("d") || seen.has("s")) || seen.has("f"));
+	return name === "uniq";
+}
 /** Exact marker grammar audited with the checker; this is NOT the external GNU/BSD flag table. */
 function auditedBuiltinArgv(argv: readonly string[]): boolean {
 	const name = argv[0]!;
@@ -54,6 +105,22 @@ function auditedBuiltinArgv(argv: readonly string[]): boolean {
 		}
 		return true;
 	}
+	if (name === "cd") return argv.length === 2 && argv[1]!.length > 0 && !argv[1]!.startsWith("-");
+	if (name === "set") {
+		if (argv.length < 2) return false;
+		for (let index = 1; index < argv.length; index++) {
+			const arg = argv[index]!;
+			if (!/^-[euo]+$/u.test(arg)) return false;
+			for (const flag of arg.slice(1)) if (flag === "o" && !["pipefail", "errexit", "nounset"].includes(argv[++index] ?? "")) return false;
+		}
+		return true;
+	}
+	if (name === "command" || name === "type" || name === "which") {
+		const start = name === "command" ? 2 : 1;
+		if (name === "command" ? argv[1] !== "-v" || argv.length < 3 : argv.length !== 2) return false;
+		return argv.slice(start).every(value => /^(?!-)[A-Za-z0-9._-]+$/u.test(value));
+	}
+	if (["cut", "tr", "uniq", "tail"].includes(name)) return stdinFilterArgv(argv);
 	const flags = fileBuiltinFlags[name];
 	if (!flags) return false;
 	let options = true;
@@ -90,17 +157,27 @@ function timeUsesPath(argv: readonly string[]): boolean {
 	return false;
 }
 
+/** A captured function or alias can preempt both native and PATH lookup. */
+export function hasBashCmdcheckShadow(program: string, script?: string): boolean {
+	if (!script) return false;
+	const escaped = program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+	return new RegExp(`^(?:${escaped}\\s*\\(\\)|alias ${escaped}=)`, "mu").test(script);
+}
+
 /** Mirror native precedence; never substitute a PATH executable for a utility that runs in-process. */
 export function resolveBashCmdcheckExecutable(
-	argv: readonly string[], cwd: string, searchPath: string | undefined,
+	argv: readonly string[], cwd: string | undefined, searchPath: string | undefined,
 	enabledBuiltins: readonly string[], script?: string,
 ): string | undefined {
 	const program = argv[0];
 	if (!program) return undefined;
+	// Absolute shells are real external interpreters, not the audited native SelfShell.
+	if (path.isAbsolute(program) && ["bash", "sh"].includes(path.basename(program)) &&
+		argv.slice(1).some(arg => /^-[^-]*c/u.test(arg))) return undefined;
 	if (!path.isAbsolute(program)) {
 		if (program.includes("/")) return undefined;
 		const escaped = program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-		if (script && new RegExp(`^(?:${escaped}\\s*\\(\\)|alias ${escaped}=)`, "mu").test(script)) return undefined;
+		if (hasBashCmdcheckShadow(program, script)) return undefined;
 		const intrinsic = intrinsicNames.includes(program);
 		const disabled = script && new RegExp(`^enable -n ${escaped}$`, "mu").test(script);
 		if (intrinsic && !disabled) return auditedBuiltinArgv(argv) ? `omp-builtin:${program}` : undefined;
