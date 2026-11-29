@@ -1,10 +1,16 @@
-import { hasBashCmdcheckShadow } from "./bash-cmdcheck-dispatch";
+import { isBashCmdcheckSyntaxArgv } from "./bash-cmdcheck-dispatch";
 import { type ApprovalShellSegment, extractApprovalShellSegments, lexShellCommand } from "./shell-tokenize";
 
 export interface BashCmdcheckSource {
 	command: string;
-	segments: readonly (ApprovalShellSegment & { nativeShellChild?: boolean })[];
+	segments: readonly ApprovalShellSegment[];
 	denyCommands: readonly string[];
+}
+
+/** First-cut controlled runs must not discard persistent cwd or option updates. */
+export function changesPersistentBashState(command: string): boolean {
+	return extractApprovalShellSegments(command)?.some(segment => (segment.cwdScope ?? 0) === 0 &&
+		["cd", "pushd", "popd", "set"].includes(segment.argv?.[0] ?? "")) ?? false;
 }
 
 /** The sole final word is the literal command string; preceding words are a bounded flag grammar. */
@@ -30,7 +36,7 @@ function nativeShellProgram(argv: readonly string[]): string | undefined {
 
 /** Classification-only SelfShell unwrapping. Execution retains the original shell invocation. */
 export function unwrapBashCmdcheckSource(
-	command: string, env: Readonly<Record<string, string>>, script?: string, toolCommands?: ReadonlySet<string>,
+	command: string, env: Readonly<Record<string, string>>, toolCommands?: ReadonlySet<string>,
 ): BashCmdcheckSource | undefined {
 	function visit(source: string, depth: number): BashCmdcheckSource | undefined {
 		// The legacy tokenizer can project constant loops. First-cut control flow is deliberately not admitted.
@@ -46,7 +52,7 @@ export function unwrapBashCmdcheckSource(
 		const segments = extractApprovalShellSegments(source);
 		if (!segments?.length) return undefined;
 		const replacements: Array<{ start: number; end: number; source: string }> = [];
-		const leaves: Array<ApprovalShellSegment & { nativeShellChild?: boolean }> = [];
+		const leaves: ApprovalShellSegment[] = [];
 		const denyCommands: string[] = [];
 		let cursor = 0;
 		for (const segment of segments) {
@@ -55,13 +61,13 @@ export function unwrapBashCmdcheckSource(
 			cursor = start + segment.text.length;
 			const argv = segment.argv;
 			if (!argv?.length || segment.unknownArgv?.length) return undefined;
-			if (argv[0] !== "bash" && argv[0] !== "sh") {
-				leaves.push(depth > 0 ? { ...segment, nativeShellChild: true } : segment);
+			if (isBashCmdcheckSyntaxArgv(argv) || (argv[0] !== "bash" && argv[0] !== "sh")) {
+				leaves.push(segment);
 				denyCommands.push(segment.text);
 				continue;
 			}
 			if (depth >= 2 || segment.resolvedExpansion ||
-				hasBashCmdcheckShadow(argv[0], depth === 0 ? script : undefined) || toolCommands?.has(argv[0]) ||
+				toolCommands?.has(argv[0]) ||
 				["BASH_ENV", "ENV", "CDPATH", "SHELLOPTS", "BASHOPTS"].some(key => Object.hasOwn(env, key)) ||
 				Object.keys(env).some(key => key.startsWith("BASH_FUNC_"))) return undefined;
 			const words = lexShellCommand(segment.text);

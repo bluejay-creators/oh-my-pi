@@ -4,7 +4,7 @@ import { shellBuiltins } from "@oh-my-pi/pi-natives";
 import { resolveBashCmdcheckExecutable } from "../../src/tools/bash-cmdcheck-dispatch";
 
 const enabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "0", PI_DISABLE_UUTILS_DESTRUCTIVE: "0",
-	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0" });
+	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0" }, false);
 const searchPath = "/usr/bin:/bin";
 
 describe("command checker native dispatch identity", () => {
@@ -69,7 +69,7 @@ describe("command checker native dispatch identity", () => {
 	});
 
 	it("honors native utility gates instead of claiming a disabled builtin", () => {
-		const disabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "1" });
+		const disabled = shellBuiltins({ PI_DISABLE_UUTILS_BUILTINS: "1" }, false);
 		expect(disabled).not.toContain("cat");
 		expect(resolveBashCmdcheckExecutable(["cat", "file"], "/", searchPath, disabled)).toBe(fs.realpathSync("/bin/cat"));
 	});
@@ -80,22 +80,10 @@ describe("command checker native dispatch identity", () => {
 		expect(resolveBashCmdcheckExecutable(["time", "-p", "/usr/bin/printf", "example"], "/", searchPath, enabled)).toBeUndefined();
 	});
 
-	it("defers function and alias shadows before intrinsics or utilities", () => {
-		for (const name of ["cat", "echo", "git"]) {
-			for (const script of [`${name} ()\n{\n false;\n}\n`, `alias ${name}='false'\n`]) {
-				expect(resolveBashCmdcheckExecutable([name, "file"], "/", searchPath, enabled, script)).toBeUndefined();
-			}
-		}
-	});
-
-	it("honors a captured disabled intrinsic", () => {
-		expect(resolveBashCmdcheckExecutable(["echo", "hello"], "/", searchPath, enabled, "enable -n echo\n"))
-			.toBe(fs.realpathSync("/bin/echo"));
-	});
 
 	it("defers unsupported or unaudited builtin argv rather than inventing a PATH identity", () => {
-		for (const argv of [["cat", "--unrecognized"], ["head", "--unrecognized"], ["grep", "pattern", "file"],
-			["rg", "pattern", "file"], ["printf", "-v", "variable", "%s", "value"], ["eval", "false"], ["env", "git", "status"]]) {
+		for (const argv of [["cat", "--unrecognized"], ["head", "--unrecognized"], ["grep", "--recursive", "pattern", "file"],
+			["rg", "--pre", "command", "pattern", "file"], ["printf", "-v", "variable", "%s", "value"], ["eval", "false"], ["env", "git", "status"]]) {
 			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
 		}
 	});
@@ -116,9 +104,33 @@ describe("command checker native dispatch identity", () => {
 		["cut", "-c1", "file"], ["tr", "-d", "a", "b"], ["tr", "-t", "a", "b"], ["tr", "", "b"],
 		["uniq", "--count"], ["uniq", "-cc"], ["uniq", "input", "output"], ["tail"], ["tail", "-f"],
 		["tail", "--lines=1"], ["tail", "-n+1"], ["tail", "-n18446744073709551616"], ["tail", "-n1", "file"],
-		["sort"], ["sort", "-n"], ["/bin/bash", "-c", "ls"], ["/bin/sh", "-ec", "ls"]]) {
+		["sort"], ["sort", "-n"]]) {
 		it(`defers unaudited state/filter/shell form ${argv.join(" ")}`, () => {
 			expect(resolveBashCmdcheckExecutable(argv, "/", searchPath, enabled)).toBeUndefined();
 		});
 	}
+});
+
+describe("command checker SelfShell syntax-only identity", () => {
+	for (const argv of [["bash", "-n", "script.sh"], ["sh", "-n", "script.sh"], ["zsh", "-n", "script.zsh"],
+		["bash", "-n", "first.sh", "second.sh"], ["zsh", "-n", "first.zsh", "second.zsh"]]) {
+		it(`proves ${argv[0]} noexec without a PATH interpreter`, () => {
+			expect(resolveBashCmdcheckExecutable(argv, "/", undefined, enabled)).toBe(`omp-self-shell:${argv[0]}`);
+		});
+	}
+	for (const argv of [["bash", "-n"], ["sh", "-n", "one", "two"], ["bash", "-nx", "script.sh"],
+		["bash", "-n", "--", "script.sh"], ["bash", "-n", ""], ["bash", "-n", "-"],
+		["bash", "-n", "-c", "command"], ["bash", "--norc", "-n", "script.sh"]]) {
+		it(`defers unproved syntax form ${argv.join(" ")}`, () => {
+			expect(resolveBashCmdcheckExecutable(argv, "/", undefined, enabled)).toBeUndefined();
+		});
+	}
+	it("does not label an absolute interpreter native", () => {
+		for (const interpreter of ["/bin/bash", "/bin/sh"]) {
+			for (const args of [["-n", "script"], ["-c", "ls"]]) {
+				expect(resolveBashCmdcheckExecutable([interpreter, ...args], "/", searchPath, enabled))
+					.toBe(fs.realpathSync(interpreter));
+			}
+		}
+	});
 });

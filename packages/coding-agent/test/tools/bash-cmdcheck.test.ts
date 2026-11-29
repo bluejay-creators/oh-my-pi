@@ -8,14 +8,13 @@ import { BashTool } from "../../src/tools/bash";
 import { resolveApproval } from "../../src/tools/approval";
 import type { ToolSession } from "../../src/tools";
 import * as checkerTrust from "../../src/tools/bash-cmdcheck-trust";
-import { getBashCmdcheckEnvironment, recordBashCmdcheckEnvironment } from "../../src/tools/bash-cmdcheck";
+import { checkBashCommand, getBashCmdcheckControlledEnvironment } from "../../src/tools/bash-cmdcheck";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as checkerModule from "../../src/tools/bash-cmdcheck";
 
 import { releaseShellSessions } from "../../src/exec/bash-executor";
 const BUN = process.execPath;
 const response = (verdict = "allow", commandClass = "read") => ({ version: 1, verdict, class: commandClass, reason: "fixture", segments: [] });
-const SAFE_SHELL_STATE = "set +o physical\nset +o xtrace\nshopt -s expand_aliases\n";
 
 describe("bash command checker front layer", () => {
 	let dir: string;
@@ -30,6 +29,7 @@ describe("bash command checker front layer", () => {
 		executable = path.join(dir, "checker");
 		behavior = path.join(dir, "behavior.json");
 		record = path.join(dir, "calls.jsonl");
+		fs.writeFileSync(path.join(dir, "policy.json"), "{}");
 		fs.writeFileSync(executable, `#!${BUN}
 import * as fs from 'node:fs';
 const behavior = JSON.parse(fs.readFileSync(${JSON.stringify(behavior)}, 'utf8'));
@@ -42,7 +42,7 @@ if (behavior.crash) process.exit(3);
 if (behavior.sleep) { process.on('SIGTERM', () => {}); await Bun.sleep(behavior.sleep); }
 const output = behavior.output;
 if (output && Array.isArray(output.segments) && !output.segments.length && !behavior.emptySegments) {
-  output.segments = JSON.parse(process.argv[process.argv.indexOf('--executables-json')+1]).map(segment => ({...segment, kind: output.class === 'quoted-data' ? 'data' : 'read'}));
+  output.segments = JSON.parse(process.argv[process.argv.indexOf('--executables-json')+1]).map(segment => ({...segment, kind: behavior.segmentKind ?? (output.class === 'durable-client' ? 'durable-client' : output.class === 'quoted-data' ? 'data' : 'read')}));
 }
 process.stdout.write(behavior.raw ?? JSON.stringify(output));
 `, { mode: 0o755 });
@@ -62,13 +62,12 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		fs.writeFileSync(behavior, JSON.stringify(value));
 	}
 
-	function subject(config: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}, global = true, seededCwd: string | false = dir): BashTool {
+	function subject(config: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}, global = true): BashTool {
 		const settings = Settings.isolated({ "bash.patterns": [{ match: "*", approval: "prompt" }], "bash.autoBackground.enabled": false, "async.enabled": false, ...overrides });
 		spyOn(settings, "getGlobalSettings").mockReturnValue(global ? {
 			bash: { cmdcheck: { enabled: true, path: executable, policy: path.join(dir, "policy.json"), ...config } },
 		} : {});
 		lastSession = { settings, cwd: dir, hasUI: false, skills: [], getSessionSpawns: () => null, getClientBridge: () => undefined, getSessionFile: () => null, getSessionId: () => dir } as ToolSession;
-		if (seededCwd !== false) recordBashCmdcheckEnvironment(lastSession, seededCwd, { PATH: process.env.PATH ?? "" }, SAFE_SHELL_STATE);
 		return new BashTool(lastSession);
 	}
 
@@ -92,13 +91,13 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		const cwd = path.join(dir, "with spaces");
 		fs.mkdirSync(cwd);
 		const command = "/usr/bin/printf '%s' '$(touch never); secret'";
-		subject({}, {}, true, cwd).approval({ command, cwd: "with spaces" });
+		subject().approval({ command, cwd: "with spaces" });
 		const snapshotPath = process.env.PATH;
 		const call = calls()[0]!;
 		expect(call.cwd).toBe(cwd);
 		expect(call.stdin).toBe(command);
 		expect(call.argv.slice(0, 6)).toEqual(["check", "--cwd", cwd, "--policy", path.join(dir, "policy.json"), "--json"]);
-		if (snapshotPath !== undefined) expect(call.argv.slice(6, 10)).toEqual(["--path", snapshotPath, "--path-source", "shell"]);
+		if (snapshotPath !== undefined) expect(call.argv.slice(6, 10)).toEqual(["--path", snapshotPath, "--path-source", "controlled"]);
 		expect(JSON.parse(call.argv.at(-1)!)).toEqual([{ argv: ["/usr/bin/printf", "%s", "$(touch never); secret"], resolvedExecutable: fs.realpathSync("/usr/bin/printf") }]);
 		expect(fs.existsSync(path.join(cwd, "never"))).toBe(false);
 		expect(JSON.stringify(log.mock.calls)).not.toContain(command);
@@ -113,17 +112,13 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(calls().map(call => call.stdin)).toEqual(["/usr/bin/printf first", "/usr/bin/printf revised"]);
 	});
 
-	it("passes the refreshed shell PATH rather than the process snapshot", () => {
-		const settings = Settings.isolated();
-		spyOn(settings, "getGlobalSettings").mockReturnValue({ bash: { cmdcheck: {
-			enabled: true, path: executable, policy: path.join(dir, "policy"),
-		} } });
-		spyOn(settings, "getShellConfig").mockReturnValue({ shell: "/bin/bash", args: ["-c"],
-			env: { PATH: "/untrusted:/usr/bin:/bin" }, prefix: undefined });
-		const session = { settings, cwd: dir } as ToolSession;
-		recordBashCmdcheckEnvironment(session, dir, { PATH: "/untrusted:/usr/bin:/bin" }, SAFE_SHELL_STATE);
-		new BashTool(session).approval({ command: "/usr/bin/printf example" });
-		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", "/untrusted:/usr/bin:/bin", "--path-source", "shell"]);
+	it("uses configured base PATH instead of the process fallback", () => {
+		const bash = subject();
+		spyOn(lastSession.settings, "getShellConfig").mockReturnValue({ shell: "/bin/bash", args: ["-c"],
+			env: { PATH: "/configured:/usr/bin:/bin" }, prefix: undefined });
+		expect(bash.approval({ command: "/usr/bin/printf example" })).toEqual({ tier: "write", policy: "allow" });
+		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", "/configured:/usr/bin:/bin", "--path-source", "controlled"]);
+		expect(calls()[0]?.transportedEnv.PATH).toBe("/configured:/usr/bin:/bin");
 	});
 
 	it("keeps denies in compound units and ordinary env wrappers", () => {
@@ -156,6 +151,34 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		spyOn(settings, "getGlobalSettings").mockReturnValue({ bash: { cmdcheck: { enabled: true, path: executable, policy: path.join(dir, "policy") } } });
 		spyOn(settings, "grantAuthority").mockReturnValue(Settings.isolated({ "bash.patterns": [{ match: "/usr/bin/printf *", approval: "deny" }] }));
 		expect(new BashTool({ settings, cwd: dir } as ToolSession).approval({ command: "/usr/bin/printf example" })).toMatchObject({ policy: "deny" });
+	});
+
+	it("keeps project denies hidden behind operator allow lists", async () => {
+		const agentDir = path.join(dir, "agent");
+		const project = path.join(dir, "project");
+		await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify({ bash: {
+			patterns: [{ match: "*", approval: "allow" }],
+			cmdcheck: { enabled: true, path: executable, policy: path.join(dir, "policy.json") },
+		} }));
+		await Bun.write(path.join(project, ".omp", "config.yml"), JSON.stringify({ bash: {
+			patterns: [{ match: "/usr/bin/printf *", approval: "deny" }],
+		} }));
+		const settings = await Settings.loadReadOnly({ cwd: project, agentDir });
+		const overlay = settings.overlay({ "bash.patterns": [{ match: "*", approval: "allow" }] });
+		expect(new BashTool({ settings: overlay, cwd: project } as ToolSession)
+			.approval({ command: "/usr/bin/printf example" })).toMatchObject({ policy: "deny" });
+	});
+
+	it("keeps hidden parent-overlay denies behind a child's allow list", async () => {
+		const agentDir = path.join(dir, "agent");
+		await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify({ bash: {
+			cmdcheck: { enabled: true, path: executable, policy: path.join(dir, "policy.json") },
+		} }));
+		const settings = await Settings.loadReadOnly({ cwd: dir, agentDir });
+		const parent = settings.overlay({ "bash.patterns": [{ match: "/usr/bin/printf *", approval: "deny" }] });
+		const child = parent.overlay({ "bash.patterns": [{ match: "*", approval: "allow" }] });
+		expect(new BashTool({ settings: child, cwd: dir } as ToolSession)
+			.approval({ command: "/usr/bin/printf example" })).toMatchObject({ policy: "deny" });
 	});
 
 	it("denies explicitly even in yolo", () => {
@@ -209,10 +232,10 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		const agentDir = path.join(dir, "agent");
 		const project = path.join(dir, "project");
 		await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify({ bash: { cmdcheck: { enabled: true, path: executable, policy: path.join(dir, "global-policy") } } }));
+		fs.writeFileSync(path.join(dir, "global-policy"), "{}");
 		await Bun.write(path.join(project, ".omp", "config.yml"), JSON.stringify({ bash: { cmdcheck: { enabled: false, path: "/missing/project-checker", policy: "/project/policy", timeoutMs: 1 } } }));
 		const settings = await Settings.loadReadOnly({ cwd: project, agentDir });
 		const session = { settings, cwd: project } as ToolSession;
-		recordBashCmdcheckEnvironment(session, project, { PATH: process.env.PATH ?? "" }, SAFE_SHELL_STATE);
 		expect(new BashTool(session).approval({ command: "/usr/bin/printf example" })).toEqual({ tier: "write", policy: "allow" });
 		expect(calls()[0]?.argv).toContain(path.join(dir, "global-policy"));
 	});
@@ -226,91 +249,68 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(calls()).toEqual([]);
 	});
 
-	it("uses the physical cwd for symlink inputs and a hoisted cd", () => {
+	it("uses physical cwd for symlink inputs but defers top-level cwd and option changes", () => {
 		const physical = path.join(dir, "physical");
 		const logical = path.join(dir, "logical");
 		fs.mkdirSync(physical);
 		fs.symlinkSync(physical, logical);
-		const bash = subject({}, {}, true, physical);
+		const bash = subject();
 		bash.approval({ command: "/usr/bin/printf example", cwd: logical });
-		bash.approval({ command: `cd ${logical} && /usr/bin/printf example` });
 		expect(calls().map(call => ({ cwd: call.cwd, stdin: call.stdin }))).toEqual([
 			{ cwd: physical, stdin: "/usr/bin/printf example" },
-			{ cwd: physical, stdin: "/usr/bin/printf example" },
 		]);
-		expect(calls().every(call => call.argv[2] === physical)).toBe(true);
+		expect(calls()[0]?.argv[2]).toBe(physical);
+		for (const command of [`cd ${logical} && /usr/bin/printf example`, "set -eu; ls", "set -x"]) {
+			expect(bash.approval({ command })).toEqual(subject({ enabled: false }).approval({ command }));
+		}
+		expect(calls()).toHaveLength(1);
 	});
 
 	it("binds bare in-process leaves to builtin identities rather than PATH", () => {
 		const bash = subject();
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, SAFE_SHELL_STATE);
+		const searchPath = lastSession.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		bash.approval({ command: "ls" });
-		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", "/usr/bin:/bin", "--path-source", "shell"]);
+		expect(calls()[0]?.argv.slice(6, 10)).toEqual(["--path", searchPath!, "--path-source", "controlled"]);
 		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["ls"], resolvedExecutable: "omp-builtin:ls" }]);
 	});
 
-	it("passes exactly the seeded Git environment with seed provenance", () => {
+	it("uses a fresh frozen controlled environment without warming a persistent shell", () => {
 		const bash = subject();
-		const env = {
-			PATH: "/usr/bin:/bin", HOME: path.join(dir, "seed-home"), XDG_CONFIG_HOME: path.join(dir, "seed-xdg"),
-			GIT_CONFIG_GLOBAL: path.join(dir, "global.gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null",
-			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.sshCommand", GIT_CONFIG_VALUE_0: "/bin/false",
-			GIT_SSH_COMMAND: "/bin/false", GIT_TEST_EMPTY: "", UNRELATED_SECRET: "not-for-checker",
-			RIPGREP_CONFIG_PATH: "/seed/rg.conf", GH_PAGER: "seed-gh-pager", PAGER: "seed-pager", GH_FORCE_TTY: "1",
-			GH_CONFIG_DIR: "/seed/gh", GIT_PAGER: "seed-git-pager", LESS: "-R", LESSOPEN: "|seed-less %s",
-			BASH_ENV: "", ENV: "", CDPATH: "", SHELLOPTS: "", BASHOPTS: "", "BASH_FUNC_probe%%": "() { echo private-function-body; }",
-		};
-		recordBashCmdcheckEnvironment(lastSession, dir, env, SAFE_SHELL_STATE);
-		env.GIT_CONFIG_VALUE_0 = "changed-after-refresh";
-		bash.approval({ command: "/usr/bin/printf example" });
-		const argv = calls()[0]!.argv;
-		expect(argv[argv.indexOf("--env-source") + 1]).toBe("seed");
-		expect(calls()[0]!.transportedEnv).toEqual({
-			PATH: "/usr/bin:/bin", HOME: path.join(dir, "seed-home"), XDG_CONFIG_HOME: path.join(dir, "seed-xdg"),
-			GIT_CONFIG_GLOBAL: path.join(dir, "global.gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null",
-			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.sshCommand", GIT_CONFIG_VALUE_0: "/bin/false",
-			GIT_SSH_COMMAND: "/bin/false", GIT_TEST_EMPTY: "",
-			RIPGREP_CONFIG_PATH: "/seed/rg.conf", GH_PAGER: "seed-gh-pager", PAGER: "seed-pager", GH_FORCE_TTY: "1",
-			GH_CONFIG_DIR: "/seed/gh", GIT_PAGER: "seed-git-pager", LESS: "-R", LESSOPEN: "|seed-less %s",
-			BASH_ENV: "", ENV: "", CDPATH: "", SHELLOPTS: "", BASHOPTS: "", "BASH_FUNC_probe%%": "",
-		});
-		expect(JSON.stringify(log.mock.calls)).not.toContain("global.gitconfig");
-		expect(JSON.stringify(log.mock.calls)).not.toContain("private-function-body");
-		expect(JSON.stringify(calls()[0])).not.toContain("private-function-body");
+		const environment = getBashCmdcheckControlledEnvironment(lastSession.settings, "read")!;
+		expect(environment.source).toBe("controlled");
+		expect(Object.isFrozen(environment)).toBe(true);
+		expect(Object.isFrozen(environment.env)).toBe(true);
+		expect(Object.isFrozen(environment.builtins)).toBe(true);
+		expect(bash.approval({ command: "ls" })).toEqual({ tier: "write", policy: "allow" });
+		expect(calls()).toHaveLength(1);
+		expect(calls()[0]?.transportedEnv).toEqual(environment.env);
 	});
 
-	it("never executes with a snapshot, then scrubs the child and privately transports a refreshed seed", () => {
-		const overrides = { HOME: path.join(dir, "process-home"), XDG_CONFIG_HOME: path.join(dir, "process-xdg"),
-			GIT_CONFIG_GLOBAL: path.join(dir, "process.gitconfig"), GIT_TRANSPORT_TEST: "process-git", UNRELATED_SECRET: "private-sentinel",
-			RIPGREP_CONFIG_PATH: "/process/rg.conf", GH_PAGER: "process-gh-pager", PAGER: "process-pager",
-			GH_FORCE_TTY: "1", GH_CONFIG_DIR: "/process/gh", GIT_PAGER: "process-git-pager", LESS: "-R", LESSOPEN: "|process-less %s" };
+	it("scrubs process secrets and loaders and transports only the selected environment privately", () => {
+		const overrides = {
+			UNRELATED_SECRET: "private-sentinel", GIT_SSH_COMMAND: "private-git-command",
+			LD_PRELOAD: "private-loader", DYLD_INSERT_LIBRARIES: "private-dyld",
+			BASH_ENV: "private-startup", ENV: "private-env-startup", CDPATH: "private-cd",
+			SHELLOPTS: "xtrace", BASHOPTS: "extdebug", "BASH_FUNC_probe%%": "() { private-function-body; }",
+		};
 		const saved = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
 		Object.assign(process.env, overrides);
 		try {
-			const bash = subject({}, {}, true, false);
-			expect(bash.approval({ command: "/usr/bin/printf example" })).toEqual({ tier: "exec", override: true, policy: "prompt", reason: "Prompt required by bash pattern: *" });
-			expect(calls()).toEqual([]);
-			const snapshot = getBashCmdcheckEnvironment(lastSession, dir);
-			expect(snapshot.source).toBe("snapshot");
-			expect(snapshot.seedStatus).toBe("unseeded");
-			recordBashCmdcheckEnvironment(lastSession, dir, Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)), SAFE_SHELL_STATE);
-			bash.approval({ command: "/usr/bin/printf example" });
+			const bash = subject();
+			const selected = getBashCmdcheckControlledEnvironment(lastSession.settings, "read")!;
+			expect(bash.approval({ command: "/usr/bin/printf example" })).toEqual({ tier: "write", policy: "allow" });
 			const call = calls()[0]!;
-			expect(call.argv[call.argv.indexOf("--env-source") + 1]).toBe("seed");
-			const expected: Record<string, string> = {};
-			for (const [key, value] of Object.entries(process.env)) {
-				if (value !== undefined && (["PATH", "HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH", "GH_PAGER", "PAGER",
-					"GH_FORCE_TTY", "GH_CONFIG_DIR", "GIT_PAGER", "LESS", "LESSOPEN", "BASH_ENV", "ENV", "CDPATH", "SHELLOPTS", "BASHOPTS"].includes(key) || key.startsWith("GIT_"))) expected[key] = value;
-				if (key.startsWith("BASH_FUNC_")) expected[key] = "";
+			expect(call.argv[call.argv.indexOf("--env-source") + 1]).toBe("controlled");
+			expect(call.transportedEnv).toEqual(selected.env);
+			for (const key of Object.keys(overrides)) {
+				expect(call.transportedEnv[key]).toBeUndefined();
+				expect(call.env[key]).toBeUndefined();
 			}
-			expect(call.transportedEnv).toEqual(expected);
-			expect(Object.keys(call.env).filter(key => ["PATH", "HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH",
-				"GH_PAGER", "PAGER", "GH_FORCE_TTY", "GH_CONFIG_DIR", "LESS", "LESSOPEN"].includes(key) || key.startsWith("GIT_"))).toEqual([]);
-			expect(call.env.UNRELATED_SECRET).toBeUndefined();
-			expect(JSON.stringify(log.mock.calls)).not.toContain("private-sentinel");
 			expect(call.argv[call.argv.indexOf("--env-json") + 1]).toBe("3");
 			expect(call.envMode).toBe(0o600);
 			expect(call.envLinks).toBe(0);
+			expect(JSON.stringify(log.mock.calls)).not.toContain("private-");
+			expect(call.argv.join(" ")).not.toContain("private-");
 		} finally {
 			for (const [key, value] of Object.entries(saved)) {
 				if (value === undefined) delete process.env[key];
@@ -319,30 +319,81 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		}
 	});
 
-	it("clears failed or session/cwd-mismatched shell refreshes instead of trusting stale PATH", () => {
-		subject();
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, SAFE_SHELL_STATE);
-		expect(getBashCmdcheckEnvironment(lastSession, dir).source).toBe("shell");
-		expect(getBashCmdcheckEnvironment(lastSession, path.join(dir, "other")).source).toBe("snapshot");
-		const sessionId = spyOn(lastSession, "getSessionId").mockReturnValue("new-session");
-		expect(getBashCmdcheckEnvironment(lastSession, dir).source).toBe("snapshot");
-		// An old async refresh finishing after a switch must retain its captured identity.
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, "", { sessionId: dir });
-		expect(getBashCmdcheckEnvironment(lastSession, dir).source).toBe("snapshot");
-		sessionId.mockRestore();
-		recordBashCmdcheckEnvironment(lastSession, dir);
-		expect(getBashCmdcheckEnvironment(lastSession, dir).source).toBe("snapshot");
+	it("isolates class additions and retains the exact selected environment for recheck", () => {
+		const saved = process.env.CMDCHECK_CLASS_TOKEN;
+		process.env.CMDCHECK_CLASS_TOKEN = "private-process-token";
+		try {
+			fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({
+				enabled_classes: ["read", "durable-client"],
+				class_env_allowlist: { "durable-client": ["CMDCHECK_CLASS_TOKEN"] },
+			}));
+			setBehavior({ output: response("allow", "durable-client") });
+			const bash = subject();
+			spyOn(lastSession.settings, "getShellConfig").mockReturnValue({
+				shell: "/bin/bash", args: ["-c"], env: { CMDCHECK_CLASS_TOKEN: "project-token" }, prefix: undefined,
+			});
+			const checked = checkBashCommand(lastSession.settings, "/usr/bin/printf example", dir)!;
+			expect(checked.verdict).toBe("allow");
+			expect(checked.environment?.commandClass).toBe("durable-client");
+			expect(calls().map(call => call.transportedEnv.CMDCHECK_CLASS_TOKEN)).toEqual([undefined, "private-process-token"]);
+			process.env.CMDCHECK_CLASS_TOKEN = "changed-after-admission";
+			const rechecked = checkBashCommand(lastSession.settings, "/usr/bin/printf example", dir, checked.environment)!;
+			expect(rechecked.environment).toBe(checked.environment);
+			expect(calls().at(-1)?.transportedEnv.CMDCHECK_CLASS_TOKEN).toBe("private-process-token");
+			expect(bash.approval({ command: "/usr/bin/printf example" })).toEqual({ tier: "write", policy: "allow" });
+			expect(JSON.stringify(log.mock.calls)).not.toContain("private-process-token");
+			expect(JSON.stringify(log.mock.calls)).not.toContain("changed-after-admission");
+		} finally {
+			if (saved === undefined) delete process.env.CMDCHECK_CLASS_TOKEN;
+			else process.env.CMDCHECK_CLASS_TOKEN = saved;
+		}
 	});
 
-	it("defers unresolved, shadowed, unaudited builtin, shell function and alias executables without invoking the checker", () => {
+	it("retains the admitted class environment through BashTool's final recheck", async () => {
+		const saved = process.env.CMDCHECK_CLASS_TOKEN;
+		process.env.CMDCHECK_CLASS_TOKEN = "private-admitted-token";
+		try {
+			fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({
+				enabled_classes: ["durable-client"],
+				class_env_allowlist: { "durable-client": ["CMDCHECK_CLASS_TOKEN"] },
+			}));
+			setBehavior({ output: response("allow", "durable-client") });
+			const bash = subject();
+			const input = { command: "/usr/bin/printf example" };
+			expect(bash.approval(input)).toEqual({ tier: "write", policy: "allow" });
+			process.env.CMDCHECK_CLASS_TOKEN = "private-later-token";
+			setBehavior({ output: response("defer", "durable-client") });
+			const approve = spyOn({ approve: async (_prompt: { full: string }) => "deny" as const }, "approve");
+			const context = { settings: lastSession.settings, hasUI: true, ui: { approve, select: async () => undefined } } as unknown as AgentToolContext;
+			await expect(bash.execute("retained-class-env", input, undefined, undefined, context)).rejects.toThrow("Tool call denied by user");
+			expect(approve).toHaveBeenCalledTimes(1);
+			expect(calls().map(call => call.transportedEnv.CMDCHECK_CLASS_TOKEN)).toEqual(["private-admitted-token", "private-admitted-token"]);
+			expect(JSON.stringify(log.mock.calls)).not.toContain("private-");
+		} finally {
+			if (saved === undefined) delete process.env.CMDCHECK_CLASS_TOKEN;
+			else process.env.CMDCHECK_CLASS_TOKEN = saved;
+		}
+	});
+
+	for (const forbidden of ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "CDPATH", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_probe"]) {
+		it(`fails closed when a class requests forbidden environment ${forbidden}`, () => {
+			fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({
+				enabled_classes: ["durable-client"], class_env_allowlist: { "durable-client": [forbidden] },
+			}));
+			const bash = subject();
+			expect(getBashCmdcheckControlledEnvironment(lastSession.settings, "durable-client")).toBeUndefined();
+			expect(bash.approval({ command: "/usr/bin/printf example" })).toEqual(subject({ enabled: false }).approval({ command: "/usr/bin/printf example" }));
+			expect(calls()).toEqual([]);
+		});
+	}
+
+	it("defers unresolved, shadowed and unaudited executables without invoking the checker", () => {
 		const bash = subject();
 		fs.writeFileSync(path.join(dir, "git"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: `${dir}:/usr/bin:/bin` }, SAFE_SHELL_STATE);
+		spyOn(lastSession.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash", args: ["-c"], env: { PATH: `${dir}:/usr/bin:/bin` }, prefix: undefined,
+		});
 		bash.approval({ command: "git status" });
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, SAFE_SHELL_STATE + "ls ()\n{\n false;\n}\n");
-		bash.approval({ command: "ls" });
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" }, SAFE_SHELL_STATE + "alias ls='false'\n");
-		bash.approval({ command: "ls" });
 		bash.approval({ command: "printf -v variable %s example" });
 		bash.approval({ command: "missing-approval-executable" });
 		bash.approval({ command: "./ls" });
@@ -377,7 +428,7 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 
 	it("falls back to a real final-command prompt when admission's checker allow is lost", async () => {
 		const bash = subject();
-		const input = { command: `cd ${dir} && /usr/bin/printf example` };
+		const input = { command: "/usr/bin/printf example" };
 		expect(bash.approval(input)).toEqual({ tier: "write", policy: "allow" });
 		setBehavior({ output: response("defer") });
 		const approve = spyOn({ approve: async (_prompt: { full: string }) => "deny" as const }, "approve");
@@ -402,7 +453,7 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 	]) {
 		it(`checks the identical prepared command at admission and execution: ${command.split("\n")[0]}`, async () => {
 			const checker = spyOn(checkerModule, "checkBashCommand")
-				.mockReturnValueOnce({ verdict: "allow", class: "read" })
+				.mockImplementationOnce(settings => ({ verdict: "allow", class: "read", environment: getBashCmdcheckControlledEnvironment(settings, "read") }))
 				.mockReturnValue({ verdict: "defer", class: "unknown" });
 			try {
 				const bash = subject({}, { "worktree.clone": true });
@@ -457,31 +508,19 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(bridged.approval({ command: "cat file", async: true })).toEqual({ tier: "write", policy: "allow" });
 		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([{ argv: ["cat", "file"], resolvedExecutable: "omp-builtin:cat" }]);
 	});
-	it("only invokes the checker after a real native completion refresh, and invalidates on the next run", async () => {
-		const bash = subject({}, { "bash.direnv": "off", "bashInterceptor.enabled": false }, true, false);
-		expect(bash.approval({ command: "ls" })).toMatchObject({ policy: "prompt" });
-		expect(calls()).toEqual([]);
-		const result = await bash.execute("first-native-seed", { command: "printf '%s' ready" });
-		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("ready") });
-		const started = performance.now();
-		while (getBashCmdcheckEnvironment(lastSession, dir).seedStatus === "pending" && performance.now() - started < 600) await Bun.sleep(5);
-		const environment = getBashCmdcheckEnvironment(lastSession, dir);
-		expect(environment).toMatchObject({ source: "shell", seedStatus: "ready", shellStateKnown: true });
-		expect(environment.script).toContain("set +o xtrace");
-		expect(environment.script).toContain("shopt -");
-		expect(bash.approval({ command: "ls" })).toEqual({ tier: "write", policy: "allow" });
-		const generation = environment.generation!;
-		await bash.execute("private-xtrace", { command: "set -x" });
-		const refreshed = performance.now();
-		while (getBashCmdcheckEnvironment(lastSession, dir).seedStatus === "pending" && performance.now() - refreshed < 600) await Bun.sleep(5);
-		expect(getBashCmdcheckEnvironment(lastSession, dir).generation).toBeGreaterThan(generation);
-		expect(getBashCmdcheckEnvironment(lastSession, dir).shellStateKnown).toBe(false);
-		const count = calls().length;
-		expect(bash.approval({ command: "ls" })).toMatchObject({ policy: "prompt" });
-		expect(calls()).toHaveLength(count);
+	it("keeps final-command prompt authority when a revised command loses its allow", async () => {
+		const bash = subject();
+		expect(bash.approval({ command: "/usr/bin/printf first" })).toEqual({ tier: "write", policy: "allow" });
+		setBehavior({ output: response("defer") });
+		const approve = spyOn({ approve: async (_prompt: { full: string }) => "deny" as const }, "approve");
+		const context = { settings: lastSession.settings, hasUI: true, ui: { approve, select: async () => undefined } } as unknown as AgentToolContext;
+		await expect(bash.execute("revised-command", { command: "/usr/bin/printf revised" }, undefined, undefined, context)).rejects.toThrow("Tool call denied by user");
+		expect(approve).toHaveBeenCalledTimes(1);
+		expect(approve.mock.calls[0]?.[0].full).toContain("/usr/bin/printf revised");
+		expect(calls().at(-1)?.stdin).toBe("/usr/bin/printf revised");
 	});
 
-	for (const command of ["bash -c 'ls'", "sh -euo pipefail -c 'pwd'", "set -eu; cd sub; ls", "printf '%s' text | cut -c1 | tr a b | uniq -c | tail -n1", "command -v git; type ls; which git"]) {
+	for (const command of ["bash -c 'ls'", "sh -euo pipefail -c 'pwd'", "bash -c 'cd /; ls'", "printf '%s' text | cut -c1 | tr a b | uniq -c | tail -n1", "command -v git; type ls; which git"]) {
 		it(`passes proved native list leaves through the checker: ${command}`, () => {
 			expect(subject().approval({ command })).toEqual({ tier: "write", policy: "allow" });
 			expect(calls()).toHaveLength(1);
@@ -510,10 +549,8 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 		expect(checker.approval({ command: "ls" })).toMatchObject({ policy: "prompt" });
 		expect(calls()).toEqual([]);
 	});
-	it("resolves SelfShell's fresh intrinsics without inheriting a parent's enable/alias/function state", () => {
+	it("resolves SelfShell's fresh intrinsics in the controlled environment", () => {
 		const bash = subject();
-		recordBashCmdcheckEnvironment(lastSession, dir, { PATH: "/usr/bin:/bin" },
-			SAFE_SHELL_STATE + "enable -n pwd\nalias ls='false'\n");
 		expect(bash.approval({ command: "bash -c 'pwd; ls'" })).toEqual({ tier: "write", policy: "allow" });
 		expect(JSON.parse(calls()[0]!.argv.at(-1)!)).toEqual([
 			{ argv: ["pwd"], resolvedExecutable: "omp-builtin:pwd" },
@@ -526,5 +563,67 @@ process.stdout.write(behavior.raw ?? JSON.stringify(output));
 			const command = `bash -c 'sh -c "ls file"'`;
 			expect(subject({}, { "bash.patterns": [{ match: "*", approval: "allow" }, { match, approval: "deny" }] }).approval({ command })).toMatchObject({ policy: "deny" });
 		}
+	});
+	for (const command of ["bash -n script.sh", "sh -n script.sh", "zsh -n script.zsh"]) {
+		it(`transports and validates a syntax-only native identity: ${command}`, () => {
+			expect(subject().approval({ command })).toEqual({ tier: "write", policy: "allow" });
+			const call = calls()[0]!;
+			expect(call.stdin).toBe(command);
+			expect(JSON.parse(call.argv.at(-1)!)).toEqual([{ argv: command.split(" "), resolvedExecutable: `omp-self-shell:${command.split(" ")[0]}` }]);
+		});
+	}
+	for (const command of ["grep -nE literal file", "rg -n -g '*.ts' literal file", "git worktree list | grep -E literal"]) {
+		it(`admits the audited native search leaves: ${command}`, () => {
+			expect(subject().approval({ command })).toEqual({ tier: "write", policy: "allow" });
+			const bindings: Array<{argv: string[]; resolvedExecutable: string}> = JSON.parse(calls()[0]!.argv.at(-1)!);
+			expect(bindings.filter(item => ["grep", "rg"].includes(item.argv[0]!))
+				.every(item => item.resolvedExecutable === `omp-builtin:${item.argv[0]}`)).toBe(true);
+		});
+	}
+	it("rejects mismatched, wrong-command and wrong-argv SelfShell markers", () => {
+		for (const [command, argv, identity] of [
+			["bash -n script.sh", ["bash", "-n", "script.sh"], "omp-self-shell:sh"],
+			["bash -n script.sh", ["bash", "-n", "script.sh"], "omp-builtin:bash"],
+			["/bin/bash -n script.sh", ["/bin/bash", "-n", "script.sh"], "omp-self-shell:/bin/bash"],
+			["echo hello", ["echo", "hello"], "omp-self-shell:echo"],
+		] as const) {
+			setBehavior({ output: { ...response(), segments: [{argv,kind:"read",resolvedExecutable:identity}] } });
+			expect(subject().approval({command})).toEqual(subject({enabled:false}).approval({command}));
+		}
+	});
+	it("honours only policy-enabled classes, defaulting only when the field is absent", () => {
+		for (const [classes, commandClass, allowed] of [
+			[undefined, "read", true], [undefined, "quoted-data", true], [undefined, "durable-client", false],
+			[[], "read", false], [["read"], "quoted-data", false], [["durable-client"], "durable-client", true],
+			[["feature-push"], "feature-push", true], [["durable-client"], "read", false],
+			[null, "read", false], [["read", 1], "read", false], [["invalid class"], "read", false],
+		] as const) {
+			fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify(classes === undefined ? {} : {enabled_classes:classes}));
+			setBehavior({output:response("allow", commandClass)});
+			const actual = subject().approval({command:"/usr/bin/printf example"});
+			expect(actual).toEqual(allowed ? {tier:"write",policy:"allow"} : subject({enabled:false}).approval({command:"/usr/bin/printf example"}));
+		}
+	});
+	it("preserves global deny precedence for a newly enabled class", () => {
+		fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({enabled_classes:["durable-client"]}));
+		setBehavior({output:response("allow","durable-client")});
+		expect(subject({},{"bash.patterns":[{match:"*",approval:"allow"},{match:"/usr/bin/printf *",approval:"deny"}]})
+			.approval({command:"/usr/bin/printf example"})).toMatchObject({policy:"deny"});
+	});
+	it("requires a matching durable-client segment as well as managed enablement", () => {
+		fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({ enabled_classes: ["durable-client"] }));
+		for (const segmentKind of ["read", "data", "unknown"]) {
+			setBehavior({ output: response("allow", "durable-client"), segmentKind });
+			expect(subject().approval({ command: "/usr/bin/printf example" })).toEqual(
+				subject({ enabled: false }).approval({ command: "/usr/bin/printf example" }));
+		}
+		setBehavior({ output: response("allow", "read"), segmentKind: "durable-client" });
+		fs.writeFileSync(path.join(dir, "policy.json"), "{}");
+		expect(subject().approval({ command: "/usr/bin/printf example" })).toEqual(
+			subject({ enabled: false }).approval({ command: "/usr/bin/printf example" }));
+	});
+	it("never falls back to enabled default classes for malformed policy JSON", () => {
+		fs.writeFileSync(path.join(dir, "policy.json"), "not JSON");
+		expect(subject().approval({command:"/usr/bin/printf example"})).toEqual(subject({enabled:false}).approval({command:"/usr/bin/printf example"}));
 	});
 });

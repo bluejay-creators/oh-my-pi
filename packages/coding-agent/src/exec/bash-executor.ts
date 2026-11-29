@@ -81,6 +81,12 @@ export interface BashExecutorOptions {
 	seedSessionKey?: string;
 	/** Additional environment variables to inject */
 	env?: Record<string, string>;
+	/**
+	 * Exact environment for a fresh embedded shell, without startup files,
+	 * inherited process/session state, or environment augmentation.
+	 * Incompatible with user-shell and PTY execution.
+	 */
+	controlledEnv?: Readonly<Record<string, string>>;
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
 	useUserShell?: boolean;
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
@@ -766,8 +772,18 @@ async function executeUserShellPty(run: {
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	const controlledEnv = options?.controlledEnv;
+	const controlled = controlledEnv !== undefined;
+	if (controlled && (options?.useUserShell === true || options?.pty !== undefined)) {
+		throw new Error("Controlled execution cannot use a user shell or PTY");
+	}
+	if (controlled && typeof Shell.prototype.inheritsEnv !== "function") {
+		throw new Error("Controlled execution requires native Shell.inheritsEnv support");
+	}
 	const settings = await Settings.init();
-	const baseShellConfig = settings.getShellConfig();
+	const baseShellConfig = controlled
+		? { shell: "", args: [], env: {}, prefix: undefined }
+		: settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
 	const { shell, args, env: shellEnv, prefix } = shellConfig;
@@ -798,18 +814,20 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
-	const [snapshotPath, preflight] = await Promise.all([
-		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
-		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
-			callerEnv: options?.env,
-			signal: options?.signal,
-			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
-			callerTimeoutMs: options?.timeout,
-			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
-			commandPrefix: prefix,
-		}),
-	]);
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const [snapshotPath, preflight] = controlled
+		? [null, { command, env: controlledEnv }] as const
+		: await Promise.all([
+				bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
+				applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
+					callerEnv: options?.env,
+					signal: options?.signal,
+					timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
+					callerTimeoutMs: options?.timeout,
+					direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
+					commandPrefix: prefix,
+				}),
+			]);
+	const commandEnv = controlledEnv ?? buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -895,15 +913,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
+	const sessionEnv = controlledEnv ?? (options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+		: shellEnv);
 	const shellOptions = {
 		sessionEnv,
+		...(controlled ? { inheritEnv: false } : {}),
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	const sessionKey = controlled ? "" : buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When
@@ -912,9 +931,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// from the session's state before the owner's command and carry what they
 	// set back into it once they end. A cancelled command keeps owning the
 	// session until its native run settles.
-	const sessionBusy = shellSessionsInUse.has(sessionKey);
-	let shellSession = sessionBusy ? undefined : shellSessions.get(sessionKey);
-	if (!shellSession && !sessionBusy) {
+	const sessionBusy = !controlled && shellSessionsInUse.has(sessionKey);
+	let shellSession = controlled || sessionBusy ? undefined : shellSessions.get(sessionKey);
+	if (!controlled && !shellSession && !sessionBusy) {
 		const seed =
 			options?.seedSessionKey === undefined
 				? undefined
@@ -926,6 +945,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 	const busyShell = sessionBusy ? shellSessions.get(sessionKey) : undefined;
 	const executionShell = shellSession ?? busyShell?.fork() ?? new Shell(shellOptions);
+	if (controlled && executionShell.inheritsEnv() !== false) {
+		await sink.dispose();
+		throw new Error("Controlled execution requires a native shell with environment inheritance disabled");
+	}
 	if (shellSession) {
 		shellSessionsInUse.add(sessionKey);
 	}
@@ -1015,7 +1038,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
 				speech: options?.speech,
-				commands: options?.commands,
+				commands: controlled ? undefined : options?.commands,
 				streams: options?.streams,
 				trace: runTrace,
 			},
@@ -1161,6 +1184,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			} else {
 				await releasePersistentShell(release, { reset: resetSession });
 			}
+		} else if (controlled && !resetSession && !runAbortController.signal.aborted) {
+			await retainShellWithLiveBackgroundJobs(executionShell, options?.sessionKey ?? "");
 		}
 	}
 }

@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn controlled_session_vars_preserve_exact_selection() {
+	let selected = HashMap::from([
+		("PATH".to_string(), "relative::/selected/bin".to_string()),
+		("Path".to_string(), "case-preserved".to_string()),
+		("TMPDIR".to_string(), "/tmp/../selected temp/".to_string()),
+		("GIT_DIR".to_string(), "selected.git".to_string()),
+		("OMP_SELECTED_VALUE".to_string(), "  exact value\n".to_string()),
+	]);
+	let shell = Shell::new(Some(ShellOptions {
+		session_env: Some(selected.clone()),
+		inherit_env: Some(false),
+		..Default::default()
+	}));
+	assert!(!shell.inherits_env());
+	assert_eq!(session_vars(&shell.config), selected);
+	assert!(Shell::new(None).inherits_env());
+	assert!(Shell::new(Some(ShellOptions::default())).inherits_env());
+	assert!(
+		Shell::new(Some(ShellOptions {
+			inherit_env: Some(true),
+			..Default::default()
+		}))
+		.inherits_env()
+	);
+	let empty = Shell::new(Some(ShellOptions {
+		inherit_env: Some(false),
+		..Default::default()
+	}));
+	assert!(session_vars(&empty.config).is_empty());
+}
+
 /// A session over the native filesystem that starts in `cwd` with exactly
 /// `vars` (as the host env copy produced them).
 #[cfg(windows)]
@@ -101,6 +133,7 @@ async fn session_env_short_temp_matches_pwd_after_cd() {
 		.map(|key| (key.to_string(), short_str.clone()))
 		.collect();
 	let config = ShellConfig {
+		inherit_env:   true,
 		session_env:   Some(env),
 		snapshot_path: None,
 		minimizer:     None,
@@ -307,6 +340,7 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	env.insert("GIT_DIR".to_string(), "/primary/.git".to_string());
 	env.insert("OMP_GIT_ENV_PROBE".to_string(), "kept".to_string());
 	let config = ShellConfig {
+		inherit_env:   true,
 		session_env:   Some(env),
 		snapshot_path: None,
 		minimizer:     None,

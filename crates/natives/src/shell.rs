@@ -166,15 +166,18 @@ pub fn get_windows_short_path(path: String) -> String {
 /// The commands the embedded shell adds to bash's own builtins, sorted.
 ///
 /// For a session started with `sessionEnv` over this process's environment,
-/// whose `PI_DISABLE_*` switches gate them. omp's bash tool lists them to the
-/// model.
-#[napi(ts_args_type = "sessionEnv?: Record<string, string>")]
-pub fn shell_builtins(session_env: Option<Object<'_>>) -> Vec<&'static str> {
+/// whose `PI_DISABLE_*` switches gate them. With `inheritEnv: false`, only
+/// `sessionEnv` supplies those switches. omp's bash tool lists them to the model.
+#[napi(ts_args_type = "sessionEnv?: Record<string, string>, inheritEnv?: boolean")]
+pub fn shell_builtins(
+	session_env: Option<Object<'_>>,
+	inherit_env: Option<bool>,
+) -> Vec<&'static str> {
 	let var = |name: &str| {
 		session_env
 			.as_ref()
 			.and_then(|env| env.get::<String>(name).ok().flatten())
-			.or_else(|| std::env::var(name).ok())
+			.or_else(|| inherit_env.unwrap_or(true).then(|| std::env::var(name).ok()).flatten())
 	};
 	omp_shell::tools::builtins(|name| omp_shell::git::flag_on(var(name).as_deref()))
 }
@@ -249,6 +252,9 @@ impl From<MinimizerOptions> for minimizer::MinimizerOptions {
 pub struct ShellOptions {
 	/// Environment variables to apply once per session.
 	pub session_env:   Option<HashMap<String, String>>,
+	/// Inherit the process environment before applying sessionEnv (default true).
+	/// When false, use sessionEnv verbatim, without normalization or filtering.
+	pub inherit_env:   Option<bool>,
 	/// Optional snapshot file to source on session creation.
 	pub snapshot_path: Option<String>,
 	/// Optional per-command output minimizer configuration.
@@ -266,6 +272,7 @@ impl From<ShellOptions> for CoreShellOptions {
 	fn from(value: ShellOptions) -> Self {
 		Self {
 			session_env:   value.session_env,
+			inherit_env:   value.inherit_env,
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
@@ -577,6 +584,12 @@ impl Shell {
 			options => CoreShell::new(options.map(Into::into)),
 		};
 		Self { inner: Arc::new(inner) }
+	}
+
+	/// Whether new sessions inherit this process's environment.
+	#[napi]
+	pub fn inherits_env(&self) -> bool {
+		self.inner.inherits_env()
 	}
 
 	/// A new shell with this one's options whose session starts from this

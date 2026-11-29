@@ -2,11 +2,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { shellBuiltins, shellReservedCommandNames } from "@oh-my-pi/pi-natives";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
+import { isAuditedNativeGrepArgv } from "./bash-cmdcheck-grep";
+import { isAuditedNativeRgArgv } from "./bash-cmdcheck-rg";
+import { lexShellCommand } from "./shell-tokenize";
 
 const extraNames = new Set(shellBuiltins({
 	PI_DISABLE_UUTILS_BUILTINS: "0", PI_DISABLE_UUTILS_DESTRUCTIVE: "0",
 	PI_DISABLE_RM_BUILTIN: "0", PI_DISABLE_MV_BUILTIN: "0", PI_DISABLE_NOHUP_BUILTIN: "0",
-}));
+}, false));
 const reservedNames = new Set(shellReservedCommandNames());
 const intrinsicNames = ["echo", "pwd", "printf", "cd", "set", "command", "type"];
 
@@ -121,6 +124,8 @@ function auditedBuiltinArgv(argv: readonly string[]): boolean {
 		return argv.slice(start).every(value => /^(?!-)[A-Za-z0-9._-]+$/u.test(value));
 	}
 	if (["cut", "tr", "uniq", "tail"].includes(name)) return stdinFilterArgv(argv);
+	if (name === "grep") return isAuditedNativeGrepArgv(argv);
+	if (name === "rg") return isAuditedNativeRgArgv(argv);
 	const flags = fileBuiltinFlags[name];
 	if (!flags) return false;
 	let options = true;
@@ -157,17 +162,17 @@ function timeUsesPath(argv: readonly string[]): boolean {
 	return false;
 }
 
-/** A captured function or alias can preempt both native and PATH lookup. */
-export function hasBashCmdcheckShadow(program: string, script?: string): boolean {
-	if (!script) return false;
-	const escaped = program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-	return new RegExp(`^(?:${escaped}\\s*\\(\\)|alias ${escaped}=)`, "mu").test(script);
+/** Native SelfShell noexec: exact Go shellSyntaxShape, without PATH-interpreter assumptions. */
+export function isBashCmdcheckSyntaxArgv(argv: readonly string[]): boolean {
+	if (!["bash", "sh", "zsh"].includes(argv[0] ?? "") || argv.length < 3 || argv[1] !== "-n") return false;
+	if (argv[0] === "sh" && argv.length !== 3) return false;
+	return argv.slice(2).every(operand => operand.length > 0 && !operand.startsWith("-"));
 }
 
 /** Mirror native precedence; never substitute a PATH executable for a utility that runs in-process. */
 export function resolveBashCmdcheckExecutable(
 	argv: readonly string[], cwd: string | undefined, searchPath: string | undefined,
-	enabledBuiltins: readonly string[], script?: string,
+	enabledBuiltins: readonly string[],
 ): string | undefined {
 	const program = argv[0];
 	if (!program) return undefined;
@@ -176,12 +181,10 @@ export function resolveBashCmdcheckExecutable(
 		argv.slice(1).some(arg => /^-[^-]*c/u.test(arg))) return undefined;
 	if (!path.isAbsolute(program)) {
 		if (program.includes("/")) return undefined;
-		const escaped = program.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-		if (hasBashCmdcheckShadow(program, script)) return undefined;
+		if (isBashCmdcheckSyntaxArgv(argv)) return `omp-self-shell:${program}`;
 		const intrinsic = intrinsicNames.includes(program);
-		const disabled = script && new RegExp(`^enable -n ${escaped}$`, "mu").test(script);
-		if (intrinsic && !disabled) return auditedBuiltinArgv(argv) ? `omp-builtin:${program}` : undefined;
-		if (reservedNames.has(program) && !extraNames.has(program) && program !== "git" && !disabled) return undefined;
+		if (intrinsic) return auditedBuiltinArgv(argv) ? `omp-builtin:${program}` : undefined;
+		if (reservedNames.has(program) && !extraNames.has(program) && program !== "git") return undefined;
 		if (enabledBuiltins.includes(program)) {
 			if (!(program === "time" && timeUsesPath(argv))) {
 				return auditedBuiltinArgv(argv) ? `omp-builtin:${program}` : undefined;
@@ -192,4 +195,49 @@ export function resolveBashCmdcheckExecutable(
 	const selected = resolveTrustedApprovalExecutable(program, searchPath, cwd);
 	if (!selected) return undefined;
 	try { return fs.realpathSync(selected); } catch { return undefined; }
+}
+
+/** env's native Host dispatch is only attested for an externally resolved inner executable. */
+export function resolveBashCmdcheckEnv(
+	argv: readonly string[], source: string, cwd: string | undefined,
+	environment: { path: string; env: Readonly<Record<string, string>>; builtins: readonly string[] },
+	toolCommands?: ReadonlySet<string>,
+): { argv: string[]; resolvedExecutable: string; innerCommand: string } | undefined {
+	const outer = argv[0]!;
+	if (outer !== "env" && (!path.isAbsolute(outer) || path.basename(outer) !== "env")) return undefined;
+	if (outer === "env" ? !environment.builtins.includes("env") :
+		!resolveBashCmdcheckExecutable([outer], cwd, environment.path, environment.builtins)) return undefined;
+	const env = { ...environment.env };
+	let index = 1;
+	for (; index < argv.length; index++) {
+		const arg = argv[index]!;
+		if (arg === "-u") {
+			const name = argv[++index];
+			if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return undefined;
+			delete env[name];
+		} else if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(arg)) {
+			const equals = arg.indexOf("=");
+			env[arg.slice(0, equals)] = arg.slice(equals + 1);
+		} else {
+			if (arg.startsWith("-")) return undefined;
+			break;
+		}
+	}
+	if (index >= argv.length) return undefined;
+	const inner = argv.slice(index);
+	const program = inner[0]!;
+	if (!path.isAbsolute(program) && (reservedNames.has(program) || extraNames.has(program) ||
+		intrinsicNames.includes(program) || ["bash", "sh", "zsh"].includes(program) || toolCommands?.has(program))) return undefined;
+	const selected = resolveBashCmdcheckExecutable(inner, cwd, env.PATH, []);
+	if (!selected) return undefined;
+	const tokens = lexShellCommand(source);
+	if (tokens.filter(token => token.kind === "word").length !== argv.length) return undefined;
+	let word = 0, offset = 0;
+	for (const token of tokens) {
+		if (token.kind === "word" && word++ === index) {
+			return { argv: inner, resolvedExecutable: selected, innerCommand: source.slice(offset) };
+		}
+		offset += token.raw.length;
+	}
+	return undefined;
 }
