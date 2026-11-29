@@ -1,6 +1,6 @@
 // git config uses POSIX EREs, not JavaScript's noncapturing-group syntax.
 export const GIT_PUSH_CONFIG_PATTERN =
-	"^(remote[.]origin[.](url|mirror|push|pushurl)|push[.](default|followtags)|remote[.]pushdefault|url[.].*[.]pushinsteadof|branch[.].+[.](remote|pushremote|merge))$";
+	"^(remote[.]origin[.](url|mirror|push|pushurl|receivepack)|push[.](default|followtags|pushoption)|remote[.]pushdefault|url[.].*[.](pushinsteadof|insteadof)|branch[.].+[.](remote|pushremote|merge))$";
 
 const pushConfigKeyPattern = new RegExp(GIT_PUSH_CONFIG_PATTERN);
 
@@ -39,16 +39,18 @@ export function parseGitPushConfig(output: string): ReadonlyMap<string, string> 
 }
 
 /** Prove configuration cannot widen a branch push; target/upstream proof is the caller's job. */
-export function isGitPushBranchConfigSafe(config: ReadonlyMap<string, string>, branch?: string): boolean {
+export function isGitPushBranchConfigSafe(config: ReadonlyMap<string, string>, branch?: string, trustedPushUrl = false): boolean {
 	if (!config.get("remote.origin.url")?.trim()) return false;
 	for (const [key, value] of config) {
 		if (normalizePushConfigKey(key) !== key || value.includes("\0")) return false;
 		if (
 			key === "remote.origin.mirror" ||
 			key === "remote.origin.push" ||
-			key === "remote.origin.pushurl" ||
+			key === "remote.origin.receivepack" ||
+			key === "push.pushoption" ||
 			key === "push.followtags" ||
-			(key.startsWith("url.") && key.endsWith(".pushinsteadof"))
+			(!trustedPushUrl && (key === "remote.origin.pushurl" ||
+				(key.startsWith("url.") && /[.](?:pushinsteadof|insteadof)$/u.test(key))))
 		) {
 			// Presence is disqualifying, including an empty value or the boolean false.
 			return false;
