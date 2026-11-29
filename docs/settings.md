@@ -238,6 +238,42 @@ Project settings can tighten `bash.patterns` but never loosen them: `deny` and `
 
 `bash.patterns` is an approval policy, not containment. An allowed program still has the bash process's filesystem, network, and subprocess access, and a seemingly narrow program can perform broader actions through its own options or configuration. The rules govern the `bash` tool only; they do not cover shells started through `eval`. To close that path, add a `tools.approval.eval` policy (`prompt` or `deny`) as well; see [Tool approval mode](./approval-mode.md).
 
+#### Globally trusted project exceptions
+
+`bash.projectExceptions` is a separate, explicit opt-in; ordinary project `bash.patterns` still cannot loosen operator restrictions. Authorize the exact startup project directory and exception kinds in the **global config only**, with an absolute audit ledger path:
+
+```yaml
+bash:
+   trustedProjectExceptions:
+      - path: /Users/example/roles/inbox
+        kinds: [personal-pinned-pr]
+   projectExceptionLedgerPath: /Users/example/.omp/pinned-pr-ledger.jsonl
+```
+
+Then opt in from that directory's own `.omp/config.yml`:
+
+```yaml
+bash:
+   projectExceptions:
+      - kind: personal-pinned-pr
+```
+
+The typed matcher accepts only these canonical, single-command forms:
+
+```text
+ghx run personal -- pr merge <positive-decimal-PR> --repo bluejay-creators/<single-repository-name> --merge --match-head-commit <40-hex-SHA>
+ghx run personal -- pr ready <positive-decimal-PR> --repo bluejay-creators/<single-repository-name>
+```
+
+No other flags, extra arguments, assignments, wrappers, quoting, escapes, expansions, redirections, or compound commands inherit the exception. Every matching operator/project deny and prompt guard wins, regardless of order, except the exact generic merge prompt `ghx run * -- pr merge*`. The exception does not prove a PR was reviewed: the SHA pins its head, not its review status.
+
+An optional `{kind: literal, command: "exact command"}` project entry requires the global kind `literal`. It allows only that literal single command and never bypasses any operator prompt.
+
+Trust uses exact canonical startup-directory identity, not a directory prefix, a Bash `cwd` argument, a leading `cd`, or environment variables. Nested/sibling projects do not inherit it. Project settings, `--config`, and runtime overrides cannot add trust or change the global ledger path. This is not authenticated role isolation: another same-UID process can start omp in the trusted directory.
+
+Classification and previews never write the ledger. Each typed exception spend is recorded before dispatch as one serialized JSONL append containing only operation, PR, repository, SHA (`null` for ready), session ID, and timestamp. The ledger is an owner-only regular file (mode `0600`); an unsafe or unwritable ledger stops execution. It records authorized attempts, not proof GitHub completed the operation. Raw commands, environment variables, and command output are not recorded.
+
+
 ### Bash interceptor patterns
 
 `bashInterceptor` is separate from `bash.patterns`: it redirects Bash commands to dedicated tools rather than defining whether a command may execute. Enable it explicitly and configure regular-expression patterns with a replacement tool and a model-facing message:

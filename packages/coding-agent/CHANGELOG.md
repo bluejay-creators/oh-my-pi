@@ -8,6 +8,8 @@
 
 ### Added
 
+- Globally trusted project opt-ins can authorize strictly parsed personal pinned PR merges and ready calls, preserving every non-generic approval guard and writing owner-only audit records before dispatch (fm-tr397).
+
 - Dictation now works with xAI speech-to-text models such as `xai-oauth/grok-voice-transcribe-2.0` ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed

@@ -98,6 +98,11 @@ import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
+import {
+	appendBashProjectExceptionLedger,
+	type BashProjectExceptionMatch,
+	matchBashProjectException,
+} from "../exec/project-exceptions";
 
 import {
 	cfgAstEditEnabled,
@@ -111,6 +116,7 @@ import {
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
+	type TrustedBashProjectExceptions,
 	cfgBashAllowedEnvVars,
 	cfgBashAllowCompoundCommands,
 	cfgBashAutoBackgroundEnabled,
@@ -1895,6 +1901,50 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
+	/**
+	 * Project opt-ins are a separate, globally trusted seam. Unlike ordered glob
+	 * allows, they must account for every remaining restriction, including guards
+	 * written after the one generic merge prompt they may bypass.
+	 */
+	#projectException(
+		command: string,
+		policy: BashPatternPolicy,
+		authority: BashPatternPolicy,
+	): { policy: TrustedBashProjectExceptions; match: BashProjectExceptionMatch; decision: ToolApprovalDecision } | undefined {
+		const trusted = this.session.settings.getBashProjectExceptions?.();
+		if (!trusted) return undefined;
+		const match = matchBashProjectException(command, trusted, this.session.cwd);
+		if (!match) return undefined;
+		let prompt: BashApprovalPatternRule | undefined;
+		for (const rules of authority === policy ? [policy.rules] : [authority.rules, policy.rules]) {
+			for (const rule of rules) {
+				if (rule.approval === "allow" || !commandSegmentMatchesBashApprovalPattern(command, rule.match)) continue;
+				if (rule.approval === "deny") {
+					return {
+						policy: trusted, match,
+						decision: { tier: "exec", override: true, policy: "deny", reason: `Blocked by bash pattern: ${rule.match}` },
+					};
+				}
+				if (match.kind === "personal-pinned-pr" && match.operation === "merge" &&
+					rule.match === "ghx run * -- pr merge*") continue;
+				prompt ??= rule;
+			}
+		}
+		if (prompt || isCriticalBashCommand(command)) {
+			return {
+				policy: trusted, match,
+				decision: {
+					tier: "exec", override: true, policy: "prompt",
+					reason: prompt ? `Prompt required by bash pattern: ${prompt.match}` : "Critical pattern detected",
+				},
+			};
+		}
+		return {
+			policy: trusted, match,
+			decision: { tier: "write", policy: "allow", reason: `Trusted project exception: ${match.kind}` },
+		};
+	}
+
 	readonly approval = (args: unknown, ctx?: AgentToolContext): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
@@ -1908,6 +1958,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
 		}
 		const { session: policy, authority } = this.#patternPolicies();
+		const projectException = this.#projectException(command, policy, authority);
+		if (projectException) return projectException.decision;
 		const shell = cfgBashAllowCompoundCommands.get(this.session.settings)
 			? this.session.settings.getShellConfig().shell
 			: undefined;
@@ -3068,6 +3120,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (!cwdStat.isDirectory()) {
 				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
 			}
+		}
+
+		// Classification and previews never write the ledger. Spend the exception
+		// only after validation, immediately before selecting an execution route.
+		const patterns = this.#patternPolicies();
+		const projectException = this.#projectException(rawCommand, patterns.session, patterns.authority);
+		if (projectException?.match.kind === "personal-pinned-pr" &&
+			typeof projectException.decision !== "string" && projectException.decision.policy === "allow") {
+			if (!sessionId) throw new ToolError("A project exception requires a session id for its audit ledger.");
+			if (signal?.aborted) throw new ToolAbortError("Command aborted");
+			await appendBashProjectExceptionLedger(projectException.policy, projectException.match, sessionId);
 		}
 
 		if (name !== undefined) {
