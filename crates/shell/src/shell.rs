@@ -153,6 +153,7 @@ async fn requested_cwd(core: &ShellSessionCore, cwd: Option<&str>) -> Result<Opt
 #[derive(Clone)]
 struct ShellConfig {
 	session_env:   Option<HashMap<String, String>>,
+	inherit_env:   bool,
 	snapshot_path: Option<String>,
 	minimizer:     Option<minimizer::MinimizerConfig>,
 	filesystem:    Fs,
@@ -164,6 +165,9 @@ struct ShellConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ShellOptions {
 	pub session_env:   Option<HashMap<String, String>>,
+	/// Inherit the process environment before applying `session_env` (default true).
+	/// When false, use `session_env` verbatim, without normalization or filtering.
+	pub inherit_env:   Option<bool>,
 	pub snapshot_path: Option<String>,
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
@@ -287,6 +291,7 @@ impl Shell {
 		let config = match options {
 			None => ShellConfig {
 				session_env:   None,
+				inherit_env:   true,
 				snapshot_path: None,
 				minimizer:     None,
 				filesystem:    Fs::native(),
@@ -299,6 +304,7 @@ impl Shell {
 					.map(minimizer::MinimizerConfig::from_options);
 				ShellConfig {
 					session_env: opt.session_env,
+					inherit_env: opt.inherit_env.unwrap_or(true),
 					snapshot_path: opt.snapshot_path,
 					minimizer,
 					filesystem: opt.filesystem,
@@ -307,6 +313,12 @@ impl Shell {
 			},
 		};
 		Self::with_config(config)
+	}
+
+	/// Whether new sessions inherit this process's environment.
+	#[must_use]
+	pub fn inherits_env(&self) -> bool {
+		self.config.inherit_env
 	}
 
 	/// A shell that is this process's own: a process that exists to run its
@@ -322,6 +334,7 @@ impl Shell {
 	pub fn for_process(options: ShellOptions) -> Self {
 		let mut shell = Self::with_config(ShellConfig {
 			session_env:   options.session_env,
+			inherit_env:   options.inherit_env.unwrap_or(true),
 			snapshot_path: options.snapshot_path,
 			minimizer:     None,
 			filesystem:    options.filesystem,
@@ -486,6 +499,7 @@ pub async fn execute_shell(
 		.map(minimizer::MinimizerConfig::from_options);
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		inherit_env:   true,
 		snapshot_path: options.snapshot_path,
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
@@ -529,6 +543,7 @@ pub async fn execute_shell_streams(
 ) -> Result<ShellExecuteResult> {
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		inherit_env:   true,
 		snapshot_path: options.snapshot_path,
 		minimizer:     None,
 		filesystem:    options.filesystem,
@@ -969,8 +984,11 @@ fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<S
 	}
 }
 
-/// The shell's starting environment: the host's, then the session env.
+/// The shell's starting environment: selected verbatim, or host plus overrides.
 fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
+	if !config.inherit_env {
+		return config.session_env.clone().unwrap_or_default();
+	}
 	let mut vars = HashMap::new();
 	copy_env_into(&mut vars, std::env::vars_os());
 	if let Some(env) = config.session_env.as_ref() {

@@ -1102,6 +1102,16 @@ export class Settings {
 		return this.#parent;
 	}
 
+	/** Configured values before merging: security restrictions in any layer must remain visible. */
+	getConfiguredLayerValues(setting: AnySetting): readonly unknown[] {
+		const values = [...(this.#parent?.getConfiguredLayerValues(setting) ?? [])];
+		for (const layer of Object.values(this.#ownLayers())) {
+			const value = configuredValue(layer, setting, this.#cwd);
+			if (value !== undefined) values.push(structuredClone(value));
+		}
+		return values;
+	}
+
 	/** Main thread: copy of this instance's own layers and scope, for building or refreshing a worker {@link mirror}. */
 	mirrorState(): SettingsMirrorState {
 		return {

@@ -62,12 +62,14 @@ import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { truncateForPrompt } from "./approval";
+import { approvalRestrictions, denyError, requestApproval, resolveApproval, resolveApprovalFromContext, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { checkBashInterception } from "./bash-interceptor";
+import { checkBashCommand, getBashCmdcheckEnabledClasses, type CmdcheckEnvironment, type CmdcheckResult } from "./bash-cmdcheck";
+import { changesPersistentBashState } from "./bash-cmdcheck-source";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { resolveEvalBackends } from "./eval-backends";
@@ -1861,6 +1863,41 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
+	#checkerAdmissions = new Map<string, { environment: CmdcheckEnvironment; command: string; cwd: string }>();
+
+	/** Admission and execution must classify the same post-rewrite command and directory. */
+	#prepareCommand(command: string, cwd?: string) {
+		let hoistedShellCwd = false;
+		let cdSeparator: ";" | undefined;
+		const notices: string[] = [];
+		if (!cwd) {
+			const cd = extractLeadingCdTarget(command);
+			const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
+			let semicolonDirectory = false;
+			if (cd?.separator === ";" && !virtualTarget) {
+				try { semicolonDirectory = fs.statSync(resolveShellDirectory(cd.path, this.session.cwd)).isDirectory(); } catch {}
+			}
+			if (cd && (cd.separator === "&&" || semicolonDirectory)) {
+				hoistedShellCwd = !virtualTarget;
+				cwd = cd.path;
+				command = cd.rest;
+				if (cd.separator === ";") cdSeparator = ";";
+			}
+		}
+		const repaired = repairHeredocContinuations(command);
+		if (repaired !== null) {
+			notices.push("Ran without the `\\` after `<<EOF &&`: a line continuation there makes the next line a command and starts the heredoc body after it. End such lines with the operator alone.");
+			command = repaired;
+		}
+		if (cfgWorktreeClone.get(this.session.settings)) {
+			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
+			if (rewritten !== command) {
+				notices.push("Ran `git worktree add` as `omp worktree add`: a copy-on-write clone of the checkout without .git, other worktrees, or untracked .env files. Set worktree.clone=false for plain git.");
+				command = rewritten;
+			}
+		}
+		return { command, cwd, hoistedShellCwd, cdSeparator, notices };
+	}
 	/**
 	 * The interceptor message for a call, checking the raw command and the one after a leading
 	 * `cd … &&` so the wrapper hides neither shell-navigation rules nor the dedicated-tool command.
@@ -1895,10 +1932,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext): ToolApprovalDecision => {
+	readonly approval = (args: unknown, ctx?: AgentToolContext): ToolApprovalDecision => this.#assessApproval(args, ctx);
+
+	#assessApproval(args: unknown, ctx?: AgentToolContext, permitControlled = true, environment?: CmdcheckEnvironment): ToolApprovalDecision {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
+		const admissionKey = JSON.stringify([command, input.cwd]);
+		this.#checkerAdmissions.delete(admissionKey);
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
 		const cwdCommand = input.cwd ? command : (extractLeadingCdTarget(command)?.rest ?? command);
 		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
@@ -1914,9 +1955,66 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const compoundEnabled = !!shell && isPosixShell(shell);
 		const compoundSegments = compoundEnabled ? extractApprovalShellSegments(command) : null;
 		const base = input.cwd ? resolveToCwd(input.cwd, this.session.cwd) : this.session.cwd;
-		// Sync approval sees configured/process PATH, not persistent-shell/direnv exports.
-		// Execution has the latter via #sessionSeed; this snapshot limitation is deliberate.
-		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const searchPath = environment?.path ?? this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		let checked: CmdcheckResult | undefined;
+		let checkedCommand = command;
+		let checkedCwd = base;
+		const checkerStarted = performance.now();
+		try {
+			const nativeBackground = input.async === true || (blankToUndefined(input.notify) !== undefined && name === undefined);
+			const nonEmbedded = name !== undefined || input.pty === true ||
+				(this.session.getClientBridge?.()?.capabilities.terminal === true && !nativeBackground);
+			if (nonEmbedded || !permitControlled || changesPersistentBashState(command)) {
+				logger.debug("bash.cmdcheck", { verdict: "defer", class: nonEmbedded ? "non-embedded-backend" : "persistent-state-change", latencyMs: performance.now() - checkerStarted });
+			} else {
+				const prepared = this.#prepareCommand(command, input.cwd);
+				const physicalCwd = fs.realpathSync(resolveCommandCwd(prepared.cwd, this.session.cwd, prepared.hoistedShellCwd));
+				checkedCommand = prepared.command;
+				checkedCwd = physicalCwd;
+				checked = checkBashCommand(this.session.settings, prepared.command, physicalCwd, environment, toolCommands);
+			}
+		} catch {
+			// Virtual/missing/unresolvable directories cannot acquire checker authorization.
+			logger.debug("bash.cmdcheck", { verdict: "defer", class: "unresolved", latencyMs: performance.now() - checkerStarted });
+		}
+		if (checked?.verdict === "deny") {
+			return { tier: "exec", override: true, policy: "deny", reason: "Blocked by command checker" };
+		}
+		if (checked?.verdict === "allow" && checked.environment &&
+			getBashCmdcheckEnabledClasses(this.session.settings).includes(checked.class)) {
+			// No allow can erase a deny hidden by another layer's pattern list.
+			const layerRules = (this.session.settings.getConfiguredLayerValues?.(cfgBashPatterns) ?? [])
+				.flatMap(value => getBashApprovalPatternRules(value));
+			const denies = [...layerRules, ...authority.rules, ...policy.rules].filter(rule => rule.approval === "deny");
+			const denySources = command === checkedCommand && base === checkedCwd
+				? [{ command, cwd: base }] : [{ command, cwd: base }, { command: checkedCommand, cwd: checkedCwd }];
+			for (const classified of checked.classifiedCommands ?? []) {
+				if (classified !== command && classified !== checkedCommand) denySources.push({ command: classified, cwd: checkedCwd });
+			}
+			if (checked.command !== undefined && checked.command !== command && checked.command !== checkedCommand) {
+				denySources.push({ command: checked.command, cwd: checkedCwd });
+			}
+			for (const source of denySources) {
+				if (!denies.length) break;
+				const parsed = compoundEnabled ? extractApprovalShellSegments(source.command) : null;
+				const denySegments = ordinaryEnvApprovalSegments(
+					parsed ?? extractApprovalShellSegments(source.command), searchPath, source.cwd);
+				const innerCommand = ordinaryEnvApprovalLine(source.command, denySegments);
+				const legacyDeny = [source.command, ...(innerCommand === source.command ? [] : [innerCommand])]
+					.flatMap(text => legacyBashAssessment(text, denies, authority.allowedEnvVars, compoundEnabled).restrictions)
+					.find(restriction => restriction.rule.approval === "deny")?.rule;
+				const argvDeny = resolveArgvBashPatternDecision(source.command, parsed, denies,
+					authority.allowedEnvVars, source.cwd, undefined, denySegments, searchPath);
+				const deny = legacyDeny ?? (argvDeny.kind === "deny" ? argvDeny.rule : undefined);
+				if (deny) {
+					return { tier: "exec", override: true, policy: "deny", reason: `Blocked by bash pattern: ${deny.match}` };
+				}
+			}
+			this.#checkerAdmissions.set(admissionKey, {
+				environment: checked.environment, command: checked.command ?? checkedCommand, cwd: checkedCwd,
+			});
+			return { tier: "write", policy: "allow" };
+		}
 		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
@@ -1969,7 +2067,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			? `P0 approval override: ${decision.overrideClasses.join(", ")}` : undefined;
 		if (decision.kind === "allow") return { tier: "write", policy: "allow", ...(reason ? { reason } : {}) };
 		return reason ? { tier: "exec", reason } : "exec";
-	};
+	}
 	/**
 	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers
 	 * alone (`authority`, from `Settings.grantAuthority()`); `authority` is `session` when they agree.
@@ -2224,10 +2322,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): Promise<{ env: Record<string, string>; script: string }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
+		const privateFiles = [dumpPath, scriptPath];
 		const quote = (file: string): string => `'${file.replaceAll("'", `'\\''`)}'`;
 		try {
 			const sessionKey = sessionId ?? "";
-			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quote(scriptPath)} 2>/dev/null`;
+			await Promise.all(privateFiles.map(file => fs.promises.writeFile(file, "", { flag: "wx", mode: 0o600 })));
+			// Existing service/PTY handoff only: checker-approved runs never read session state.
+			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; enable -p; enable -np; } > ${quote(scriptPath)} 2>/dev/null`;
 			const result = await executeBash(dump, {
 				cwd,
 				// The same shell options as the session's calls, so the copy is of that session's shell.
@@ -2239,7 +2340,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				timeout: 10_000,
 				signal,
 			});
-			if (result.exitCode !== 0) throw new Error(result.output || `env exited ${result.exitCode}`);
+			if (result.exitCode !== 0) throw new Error("Session shell state capture failed");
 			const [dumped, script] = await Promise.all([Bun.file(dumpPath).text(), Bun.file(scriptPath).text()]);
 			const env: Record<string, string> = {};
 			for (const entry of dumped.split("\0")) {
@@ -2256,7 +2357,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			});
 			return { env: {}, script: "" };
 		} finally {
-			await Promise.all([fs.promises.rm(dumpPath, { force: true }), fs.promises.rm(scriptPath, { force: true })]);
+			await Promise.all(privateFiles.map(file => fs.promises.rm(file, { force: true })));
 		}
 	}
 
@@ -2596,6 +2697,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		sessionId: string | undefined;
 		/** That session's identity for the command (see {@link BashTool.#sessionEnv}). */
 		sessionEnv: Record<string, string>;
+		/** Exact reviewed environment; a fresh shell, not a persistent-session fork. */
+		controlledEnv?: Readonly<Record<string, string>>;
 		/** The model's `i` intent on the call, for the job's widget author. */
 		intent?: string;
 		/** The call that started the job. */
@@ -2705,6 +2808,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
+						controlledEnv: options.controlledEnv,
 						minimize: !nativeShapingOff(this.session),
 						// A call that starts in the foreground runs in the session's
 						// persistent shell, like the direct path, so its variables,
@@ -2727,7 +2831,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							toolCallId: options.toolCallId,
 						}).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
-						commands: this.#shellCommands(options.toolCommands, {
+						commands: options.controlledEnv ? undefined : this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
 							signal: runSignal,
@@ -2896,38 +3000,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
-		let command = rawCommand;
+		const admissionKey = JSON.stringify([rawCommand, cwd]);
+		const admitted = this.#checkerAdmissions.get(admissionKey);
+		this.#checkerAdmissions.delete(admissionKey);
+		const checkerAdmitted = admitted !== undefined;
+		const prepared = this.#prepareCommand(rawCommand, cwd);
+		let command = prepared.command;
+		cwd = prepared.cwd;
 		// The session this call belongs to, captured before any await: a session
 		// change while the call waits must not move it into the new session's
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
 
-		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into cwd when the
-		// model ignores the cwd parameter. The scanner captures only a single path
-		// token and defers to the shell for anything else (redirects, extra args,
-		// shell expansion), so it never absorbs shell syntax like
-		// `cd /tmp 2>/dev/null && ...` into the structured cwd. `&&` always hoists:
-		// a missing directory fails early, as the shell would short-circuit. `;`
-		// runs the rest even when `cd` fails, so it hoists only onto an existing host
-		// directory; anything else (URL targets included) stays with the shell.
-		// The target is a shell path: `/` is the filesystem root, not the workspace
-		// alias an explicit tool `cwd` keeps.
-		let hoistedShellCwd = false;
-		if (!cwd) {
-			const cd = extractLeadingCdTarget(command);
-			const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-			const semicolonDirectory =
-				cd?.separator === ";" &&
-				!virtualTarget &&
-				(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-			if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
-				hoistedShellCwd = !virtualTarget;
-				cwd = cd.path;
-				command = cd.rest;
-				if (cd.separator === ";") ran.cdSeparator = ";";
-			}
-		}
+		const hoistedShellCwd = prepared.hoistedShellCwd;
+		if (prepared.cdSeparator) ran.cdSeparator = prepared.cdSeparator;
 		// Mode selection runs on normalized fields: a caller that materializes
 		// every optional argument with empty or placeholder values still asked
 		// for a plain command. Only `async: true` or a `notify` regex is an async
@@ -2939,7 +3026,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `notify` reports output while the command runs: a service does that as it is, and anything
 		// else starts in the background as `async` does.
 		const asyncRequested = rawAsync === true || (notifySource !== undefined && name === undefined);
-		const pendingNotices: string[] = [];
+		const pendingNotices = prepared.notices;
 		if (name !== undefined) {
 			if (!this.#launchEnabled) throw new ToolError("Service launch is disabled in this session.");
 			// Without a readiness condition nothing marks this as a service but `name`, while
@@ -3005,23 +3092,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 		}
 
-		const repaired = repairHeredocContinuations(command);
-		if (repaired !== null) {
-			pendingNotices.push(
-				"Ran without the `\\` after `<<EOF &&`: a line continuation there makes the next line a command and starts the heredoc body after it. End such lines with the operator alone.",
-			);
-			command = repaired;
-		}
-
-		if (cfgWorktreeClone.get(this.session.settings)) {
-			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
-			if (rewritten !== command) {
-				pendingNotices.push(
-					"Ran `git worktree add` as `omp worktree add`: a copy-on-write clone of the checkout without .git, other worktrees, or untracked .env files. Set worktree.clone=false for plain git.",
-				);
-				command = rewritten;
-			}
-		}
 
 		// Best-effort cache invalidation: drop github-cache rows for any issue/PR
 		// number touched by a mutating `gh` subcommand inside this bash call so
@@ -3033,11 +3103,37 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand });
-		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
+		let commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
+		const finalInput = { command, cwd: commandCwd, name: rawName, pty, async: rawAsync, notify: rawNotify };
+		const approval = this.#assessApproval(finalInput, ctx, !changesPersistentBashState(rawCommand), admitted?.environment);
+		const finalAdmissionKey = JSON.stringify([command, commandCwd]);
+		const controlledAdmission = this.#checkerAdmissions.get(finalAdmissionKey);
+		this.#checkerAdmissions.delete(finalAdmissionKey);
+		const checkerStillAllows = controlledAdmission !== undefined;
+		const approvalTier = typeof approval === "string" ? approval : approval.tier;
+		if (typeof approval !== "string" && approval.policy === "deny") {
+			throw new ToolError(approval.reason ?? "Command denied");
+		}
+		if (checkerAdmitted && !checkerStillAllows) {
+			const { approvalMode, userPolicies } = resolveApprovalFromContext(ctx ?? { settings: this.session.settings });
+			const resolved = resolveApproval({ name: this.name, approval: () => approval }, finalInput,
+				approvalMode, userPolicies, undefined, approvalRestrictions(this.session.settings, commandCwd), ctx);
+			if (resolved.policy === "deny") throw denyError(resolved, this.name);
+			if (resolved.policy === "prompt") {
+				if (!ctx?.ui || ctx.hasUI === false) throw new ToolError("Bash requires approval but no interactive UI is available.");
+				ctx.onApprovalPrompt?.();
+				const answer = await requestApproval(ctx.ui, this, finalInput, { reason: resolved.reason, signal });
+				if (answer === "deny") throw new ToolError("Tool call denied by user: bash");
+			}
+		}
+		// Dispatch exactly the final reviewed source, cwd and immutable environment.
+		const controlledEnv = controlledAdmission?.environment.env;
+		if (controlledAdmission) {
+			command = controlledAdmission.command;
+			commandCwd = controlledAdmission.cwd;
+		}
 		if (cwd) ran.cwd = commandCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;
@@ -3161,6 +3257,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvalTier,
 				sessionId,
 				sessionEnv,
+				controlledEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
 				toolCallId,
 				notify,
@@ -3216,6 +3313,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvalTier,
 				sessionId,
 				sessionEnv,
+				controlledEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
 				toolCallId,
 				toolCommands: toolCommandNameList,
@@ -3627,6 +3725,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				await executeBash(command, {
 					cwd: commandCwd,
 					env: sessionEnv,
+					controlledEnv,
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
@@ -3645,7 +3744,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
-					commands: this.#shellCommands(toolCommandNameList, {
+					commands: controlledEnv ? undefined : this.#shellCommands(toolCommandNameList, {
 						toolCallId,
 						signal,
 						context: ctx,

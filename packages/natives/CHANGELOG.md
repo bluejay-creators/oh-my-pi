@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added `ShellOptions.inheritEnv` (default `true`) and `Shell.inheritsEnv()` so controlled callers can require an exact environment without process-variable inheritance. `shellBuiltins(env, false)` reports dispatch for that same non-inheriting environment.
 - Added `renderHtml` for Markdown and plain-text rendering. Both `renderHtml` and `Reader` default to reader content selection (`mode: "auto"`), support `mode: "full"` to keep all visible content, and share hidden-content options.
 - Added `Reader` for step-by-step URL reading with host-provided HTTP and browser I/O.
 
