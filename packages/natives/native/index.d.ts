@@ -813,6 +813,8 @@ export declare class Shell {
    * The options set session-scoped environment variables and a snapshot path.
    */
   constructor(options?: ShellOptions | undefined | null)
+  /** Whether new sessions inherit this process's environment. */
+  inheritsEnv(): boolean
   /**
    * A new shell with this one's options whose session starts from this
    * session's state (variables, functions, aliases, options, working
@@ -4200,10 +4202,10 @@ export declare function setHangulCompatJamoWidthOverride(value: number): void
  * The commands the embedded shell adds to bash's own builtins, sorted.
  *
  * For a session started with `sessionEnv` over this process's environment,
- * whose `PI_DISABLE_*` switches gate them. omp's bash tool lists them to the
- * model.
+ * whose `PI_DISABLE_*` switches gate them. With `inheritEnv: false`, only
+ * `sessionEnv` supplies those switches. omp's bash tool lists them to the model.
  */
-export declare function shellBuiltins(sessionEnv?: Record<string, string>): Array<string>
+export declare function shellBuiltins(sessionEnv?: Record<string, string>, inheritEnv?: boolean): Array<string>
 
 /** One invocation of a host-provided session command in the embedded shell. */
 export interface ShellCommandRequest {
@@ -4608,6 +4610,11 @@ export interface ShellFsStatFs {
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
   sessionEnv?: Record<string, string>
+  /**
+   * Inherit the process environment before applying sessionEnv (default true).
+   * When false, use sessionEnv verbatim, without normalization or filtering.
+   */
+  inheritEnv?: boolean
   /** Optional snapshot file to source on session creation. */
   snapshotPath?: string
   /** Optional per-command output minimizer configuration. */
