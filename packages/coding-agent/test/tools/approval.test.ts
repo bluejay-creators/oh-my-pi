@@ -1055,6 +1055,47 @@ describe("argv-aware bash approval regressions", () => {
 		expect(policy("git -P status")).toBe("allow");
 	});
 
+	it("allows standalone literal command lookups without an allow pattern", () => {
+		for (const command of [
+			"command -v foo",
+			"command -V foo",
+			"command -p -v foo",
+			"command -pv foo",
+			"command -v -- 'foo' /opt/bin/bar",
+		]) {
+			expect(bashApproval(command, { "bash.patterns": [] }), command).toEqual({
+				tier: "write",
+				policy: "allow",
+			});
+		}
+	});
+
+	it("keeps command execution, expansion and shell effects behind the wrapper prompt", () => {
+		const settings = { "bash.patterns": [{ match: "*", approval: "allow" }] };
+		for (const command of [
+			"command foo",
+			"command -p foo",
+			"command -x -v foo",
+			"command -v",
+			"command -v \"$operand\"",
+			"command -v $(printf foo)",
+			"command -v f*",
+			"command -v foo > lookup.txt",
+			"command -v foo && command bar",
+		]) {
+			expect(bashApproval(command, settings), command).toMatchObject({ policy: "prompt" });
+		}
+		expect(bashApproval("command -v foo", settings, "pwsh")).toMatchObject({ policy: "prompt" });
+	});
+
+	it("preserves explicitly configured restrictions on literal command lookups", () => {
+		for (const approval of ["deny", "prompt"]) {
+			expect(bashApproval("command -v foo", {
+				"bash.patterns": [{ match: "command -v *", approval }],
+			})).toMatchObject({ policy: approval });
+		}
+	});
+
 	const wrappers: Array<[string, (payload: string) => string]> = [
 		["command", payload => `command ${payload}`],
 		["command --", payload => `command -- ${payload}`],
@@ -1166,10 +1207,11 @@ describe("argv-aware bash approval regressions", () => {
 		}
 	});
 
-	it("does not add wrapper prompts to known non-Git and non-Marut payloads", () => {
+	it("keeps command execution guarded without prompting for other known benign wrapper payloads", () => {
 		for (const [name, wrap] of wrappers) {
 			const command = wrap("echo harmless");
-			const expected = name === "env assignment" ? "prompt" : "allow";
+			const expected = name === "command" || name === "command --" || name === "env assignment"
+				? "prompt" : "allow";
 			expect(policy(command), command).toBe(expected);
 			expect(policy(`echo before; ${command}`), command).toBe(expected);
 		}
