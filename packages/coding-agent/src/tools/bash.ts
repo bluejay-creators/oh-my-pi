@@ -547,6 +547,8 @@ function requiresApprovalWrapperPrompt(argv: readonly string[], unknown: readonl
 	if (unknown.includes(index)) return true;
 	const executable = path.basename(argv[index++] ?? "");
 	if (!Object.hasOwn(BASH_APPROVAL_COMMAND_WRAPPERS, executable)) return false;
+	// Lookup flags do not prove builtin dispatch in a session shell.
+	if (executable === "command") return true;
 	if (/^(?:sh|bash|zsh|ash|dash|ksh)$/u.test(executable)) {
 		for (; index < argv.length; index++) {
 			const arg = argv[index]!;
@@ -573,8 +575,7 @@ function requiresApprovalWrapperPrompt(argv: readonly string[], unknown: readonl
 		if (arg === "--") { index++; break; }
 		if (executable === "env" && isShellEnvironmentAssignment(arg)) continue;
 		if (!arg.startsWith("-")) break;
-		if ((executable === "command" && arg === "-p") ||
-			(executable === "env" && (arg === "-i" || arg === "--ignore-environment"))) continue;
+		if (executable === "env" && (arg === "-i" || arg === "--ignore-environment")) continue;
 		return true;
 	}
 	if (executable === "timeout") {
