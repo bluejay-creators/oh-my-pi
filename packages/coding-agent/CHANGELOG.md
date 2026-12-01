@@ -19,7 +19,7 @@
 
 ### Fixed
 
-- Bash approvals allow standalone `command -v` and `command -V` lookups with literal operands, including `-p`, while preserving explicit restrictions and prompts for command execution.
+- The `command` wrapper requires approval even with literal lookup flags when builtin dispatch is not guaranteed by the execution path.
 - Bash approvals keep flags and quoted data command-local, explicitly gate grouped/negated Git and Marut targets and wrappers, and limit safe-target exceptions to literal top-level commands with only success-only `cd … &&` prefixes and harmless output redirections.
 - Git approval target lookup now resolves physical repository identity and rejects parent traversal after symlinks. Marut profile names and registry boot seeds no longer bypass configured write prompts.
 - Bash approvals preserve the complete e540 decision floor per command, including mode-dependent critical overrides and unmatched exec tiers. One semantic exception cannot authorize another unmatched command; captain additions require an explicit review identity bound to the exact written rule.

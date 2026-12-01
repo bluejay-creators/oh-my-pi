@@ -1055,7 +1055,8 @@ describe("argv-aware bash approval regressions", () => {
 		expect(policy("git -P status")).toBe("allow");
 	});
 
-	it("allows standalone literal command lookups without an allow pattern", () => {
+	it("requires approval for literal command lookups in session, PTY and named service calls", () => {
+		const approval = createBashTool({ "bash.patterns": [{ match: "*", approval: "allow" }] }).approval;
 		for (const command of [
 			"command -v foo",
 			"command -V foo",
@@ -1063,10 +1064,9 @@ describe("argv-aware bash approval regressions", () => {
 			"command -pv foo",
 			"command -v -- 'foo' /opt/bin/bar",
 		]) {
-			expect(bashApproval(command, { "bash.patterns": [] }), command).toEqual({
-				tier: "write",
-				policy: "allow",
-			});
+			for (const options of [{}, { pty: true }, { name: "fixture", pty: false }]) {
+				expect(approval({ command, ...options }), command).toMatchObject({ policy: "prompt" });
+			}
 		}
 	});
 

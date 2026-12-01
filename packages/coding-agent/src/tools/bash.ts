@@ -540,33 +540,6 @@ const BASH_APPROVAL_COMMAND_WRAPPERS: Record<string, true> = {
 
 const BASH_APPROVAL_CODE_INTERPRETERS = /^(?:awk|gawk|mawk|nawk|sed|gsed|perl|python(?:\d+(?:\.\d+)*)?|pypy(?:\d+)?|node|nodejs|bun|deno|ruby|lua|luajit|julia|osascript|find)$/u;
 
-/** Only a standalone builtin lookup can avoid the command-wrapper prompt. */
-function isLiteralCommandLookup(command: string, segment: ApprovalShellSegment): boolean {
-	const argv = segment.argv;
-	if (
-		argv?.[0] !== "command" || segment.text !== command.trim() ||
-		segment.unknownArgv?.length || segment.resolvedExpansion || segment.approvalGrouped ||
-		!/^[ \t]*command[ \t]+[-\w./+@:'" \t]+$/u.test(command)
-	) return false;
-	let lookup = false;
-	let index = 1;
-	for (; index < argv.length; index++) {
-		const option = argv[index]!;
-		if (option === "--") {
-			index++;
-			break;
-		}
-		if (!option.startsWith("-")) break;
-		if (!/^-[pvV]+$/u.test(option)) return false;
-		lookup ||= option.includes("v") || option.includes("V");
-	}
-	if (!lookup || index === argv.length) return false;
-	for (; index < argv.length; index++) {
-		if (!argv[index]) return false;
-	}
-	return true;
-}
-
 /** Interpreter programs are executable payloads, never inert quoted arguments. */
 function requiresApprovalWrapperPrompt(argv: readonly string[], unknown: readonly number[] = []): boolean {
 	let index = 0;
@@ -574,6 +547,7 @@ function requiresApprovalWrapperPrompt(argv: readonly string[], unknown: readonl
 	if (unknown.includes(index)) return true;
 	const executable = path.basename(argv[index++] ?? "");
 	if (!Object.hasOwn(BASH_APPROVAL_COMMAND_WRAPPERS, executable)) return false;
+	// Lookup flags do not prove builtin dispatch in a session shell.
 	if (executable === "command") return true;
 	if (/^(?:sh|bash|zsh|ash|dash|ksh)$/u.test(executable)) {
 		for (; index < argv.length; index++) {
@@ -1167,7 +1141,6 @@ function resolveBashPatternDecision(
 	cwd?: string,
 	compoundEnabled = true,
 	searchPath: string | undefined = process.env.PATH,
-	allowCommandLookup = false,
 ): BashPatternDecision {
 	const outer = legacyBashAssessment(command, patternRules, allowedEnvVars, compoundEnabled);
 	const segments = ordinaryEnvApprovalSegments(compoundSegments ?? extractApprovalShellSegments(command), searchPath, cwd);
@@ -1188,8 +1161,7 @@ function resolveBashPatternDecision(
 		: legacy.restrictions;
 	const authorizations = original.restrictions.length || !original.matchedAllow
 		? new Map<ApprovalShellSegment, BashApprovalOverrideClass>() : undefined;
-	const commandLookup = allowCommandLookup && segments?.length === 1 && isLiteralCommandLookup(command, segments[0]!);
-	const decision = resolveArgvBashPatternDecision(command, compoundSegments, patternRules, allowedEnvVars, cwd, authorizations, segments, searchPath, commandLookup);
+	const decision = resolveArgvBashPatternDecision(command, compoundSegments, patternRules, allowedEnvVars, cwd, authorizations, segments, searchPath);
 	if (decision.kind === "deny") return decision;
 	let inertDataSegments: Set<ApprovalShellSegment> | undefined;
 	if (decision.kind === "prompt") {
@@ -1264,7 +1236,7 @@ function resolveBashPatternDecision(
 		!segment.unknownArgv?.length && !segment.resolvedExpansion)) {
 		return classes.size ? { kind: "allow", overrideClasses: [...classes] } : { kind: "allow" };
 	}
-	if (!original.matchedAllow && !commandLookup) {
+	if (!original.matchedAllow) {
 		const simple = extractSimpleApprovalShellSegments(command);
 		const target = simple?.length === segments?.length ? segments?.at(-1) : undefined;
 		const targetAuthorization = target && (authorizations?.get(target) ??
@@ -1308,7 +1280,6 @@ function resolveArgvBashPatternDecision(
 	authorizations?: Map<ApprovalShellSegment, BashApprovalOverrideClass>,
 	parsedSegments?: readonly ApprovalShellSegment[] | null,
 	searchPath: string | undefined = process.env.PATH,
-	commandLookup = false,
 ): BashPatternDecision {
 	const segments = parsedSegments ?? compoundSegments ?? extractApprovalShellSegments(command);
 	// Structural eligibility is independent of the flattened parser's inferred bindings.
@@ -1418,7 +1389,7 @@ function resolveArgvBashPatternDecision(
 				{ match: "grouped Git or Marut command (unresolved execution context)", approval: "prompt" };
 			continue;
 		}
-		if (program === "env" || (!commandLookup && Object.hasOwn(BASH_APPROVAL_COMMAND_WRAPPERS, program) &&
+		if (program === "env" || (Object.hasOwn(BASH_APPROVAL_COMMAND_WRAPPERS, program) &&
 			requiresApprovalWrapperPrompt(argv, segment.unknownArgv))) {
 			const denied = patternRules.find(rule => rule.approval === "deny" && matches(rule));
 			if (denied) return { kind: "deny", rule: denied };
@@ -1512,7 +1483,7 @@ function resolveArgvBashPatternDecision(
 		if (rule?.approval === "deny") return { kind: "deny", rule };
 		if (rule?.approval === "prompt") promptRule ??= rule;
 		if (rule?.approval === "allow") allowRule ??= rule;
-		if (!rule && !safeGit && !commandLookup) unmatched = true;
+		if (!rule && !safeGit) unmatched = true;
 		if (argv[0] === "cd") {
 			context.allowContext = false;
 			if (argv.length === 2 && !segment.unknownArgv?.length) {
@@ -1938,22 +1909,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
 		}
 		const { session: policy, authority } = this.#patternPolicies();
-		const shellConfig = this.session.settings.getShellConfig();
-		const posixShell = isPosixShell(shellConfig.shell);
-		const compoundEnabled = posixShell && cfgBashAllowCompoundCommands.get(this.session.settings);
-		const allowCommandLookup = posixShell && !shellConfig.prefix;
+		const shell = cfgBashAllowCompoundCommands.get(this.session.settings)
+			? this.session.settings.getShellConfig().shell
+			: undefined;
+		const compoundEnabled = !!shell && isPosixShell(shell);
 		const compoundSegments = compoundEnabled ? extractApprovalShellSegments(command) : null;
 		const base = input.cwd ? resolveToCwd(input.cwd, this.session.cwd) : this.session.cwd;
 		// Sync approval sees configured/process PATH, not persistent-shell/direnv exports.
 		// Execution has the latter via #sessionSeed; this snapshot limitation is deliberate.
-		const searchPath = shellConfig.env?.PATH ?? process.env.PATH;
-		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath, allowCommandLookup);
+		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
 		const authorityDecision =
 			authority === policy
 				? decision
-				: resolveBashPatternDecision(command, compoundSegments, authority.rules, authority.allowedEnvVars, base, compoundEnabled, searchPath, allowCommandLookup);
+				: resolveBashPatternDecision(command, compoundSegments, authority.rules, authority.allowedEnvVars, base, compoundEnabled, searchPath);
 		const denied =
 			authorityDecision.kind === "deny" ? authorityDecision : decision.kind === "deny" ? decision : undefined;
 		if (denied) {
