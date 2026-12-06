@@ -589,6 +589,12 @@ export class StdioTransport implements MCPTransport {
 			...Bun.env,
 			...this.config.env,
 		};
+		// Private launcher descriptors belong to the host/control process, never to ordinary
+		// MCP servers. Drop both inherited and project-configured copies before spawn.
+		for (const key in env) {
+			const name = key.toUpperCase();
+			if (name === "FM_DURABLE_HOST_CAP_FD" || name === "FM_DURABLE_EPOCH_CTL_FD") delete env[key];
+		}
 		const cwd = this.config.cwd ?? getProjectDir();
 		const spawnCommand = await resolveStdioSpawnCommand(this.config, {
 			cwd,

@@ -615,6 +615,42 @@ describe("writeFrame", () => {
 	});
 });
 
+it("ordinary stdio children never receive inherited or configured private mount descriptors", async () => {
+	const bootstrap = "FM_DURABLE_HOST_CAP_FD";
+	const epochControl = "FM_DURABLE_EPOCH_CTL_FD";
+	const previousBootstrap = Bun.env[bootstrap];
+	Bun.env[bootstrap] = "99";
+	const transport = new StdioTransport({
+		type: "stdio",
+		command: process.execPath,
+		env: { [epochControl.toLowerCase()]: "98", OMP_STDIO_TEST_FLAG: "retained" },
+		args: [
+			"-e",
+			`import { createInterface } from "node:readline";
+			for await (const line of createInterface({ input: process.stdin })) {
+				const { id } = JSON.parse(line);
+				const result = {
+					privateMetadataPresent: Object.keys(Bun.env).some(key =>
+						${JSON.stringify([bootstrap, epochControl])}.includes(key.toUpperCase())),
+					ordinaryFlag: Bun.env.OMP_STDIO_TEST_FLAG,
+				};
+				console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+			}`,
+		],
+	});
+	try {
+		await transport.connect();
+		await expect(transport.request("fixture")).resolves.toEqual({
+			privateMetadataPresent: false,
+			ordinaryFlag: "retained",
+		});
+	} finally {
+		if (previousBootstrap === undefined) delete Bun.env[bootstrap];
+		else Bun.env[bootstrap] = previousBootstrap;
+		await transport.close();
+	}
+});
+
 // ---------------------------------------------------------------------------
 // StdioTransport.notify — end-to-end behavior against a real subprocess that
 // exits before or while a notification is sent. Contract defended here:
