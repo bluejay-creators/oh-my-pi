@@ -1075,6 +1075,215 @@ describe("tool-owned dynamic approval declarations", () => {
 	});
 });
 
+describe("bash approval parser false positives", () => {
+	const ALLOW = { tier: "write", policy: "allow" } as const;
+	const policyOf = (decision: ReturnType<typeof bashApproval>) =>
+		typeof decision === "object" ? decision.policy : undefined;
+
+	describe("plain parameter expansion in arguments", () => {
+		const settingsOverrides = {
+			"bash.patterns": [
+				{ match: "gh api *", approval: "allow" },
+				{ match: "curl -s *", approval: "allow" },
+				{ match: "git *", approval: "allow" },
+				{ match: "echo *", approval: "allow" },
+				{ match: "gh api * -X*", approval: "prompt" },
+			],
+		};
+
+		it("allows a read-only GET whose URL holds $VAR or ${VAR}", () => {
+			for (const command of [
+				'gh api "repos/$OWNER/$REPO/pulls"',
+				"gh api repos/$OWNER/$REPO/pulls",
+				'gh api "repos/${OWNER}/${REPO}/pulls?state=open"',
+				'curl -s "https://api.github.com/repos/$REPO/issues"',
+				'curl -s "$URL"',
+				"git log --oneline $BASE..HEAD",
+			]) {
+				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("still treats substitution, non-plain parameters and command-position variables as control", () => {
+			for (const command of [
+				'gh api "repos/$(cat repo)/pulls"',
+				"gh api repos/`cat repo`/pulls",
+				'gh api "repos/`cat repo`/pulls"',
+				'gh api "repos/${REPO:-x}/pulls"',
+				'gh api "repos/${REPO/a/b}/pulls"',
+				'gh api "repos/$1/pulls"',
+				'gh api "repos/$@/pulls"',
+				'gh api "repos/$((1+1))/pulls"',
+				"gh api $'repos/x'",
+				"$GH api repos/x",
+				"${GH} api repos/x",
+				"GH_HOST=$HOST gh api repos/x",
+				"gh api repos/$REPO; rm -rf x",
+				"gh api repos/$REPO > out",
+				"gh api repos/$REPO | sh",
+				"gh api repos/$REPO\nrm x",
+				"echo $X 'a; b' -c",
+			]) {
+				expect(policyOf(bashApproval(command, settingsOverrides))).not.toBe("allow");
+			}
+		});
+
+		it("keeps a matching prompt rule ahead of an earlier allow rule", () => {
+			expect(bashApproval("gh api repos/$REPO -X DELETE", settingsOverrides)).toMatchObject({
+				policy: "prompt",
+				reason: "Prompt required by bash pattern: gh api * -X*",
+			});
+		});
+
+		it("keeps $-expanded push arguments prompting", () => {
+			const pushRules = {
+				"bash.patterns": [
+					{ match: "git push origin *", approval: "allow" },
+					{ match: "git push*$*", approval: "prompt" },
+				],
+			};
+			expect(bashApproval("git push origin feature/x", pushRules)).toEqual(ALLOW);
+			for (const command of ["git push origin $BRANCH", 'git push origin "$BRANCH"', "git push origin ${B}:main"]) {
+				expect(bashApproval(command, pushRules)).toMatchObject({ policy: "prompt" });
+			}
+			// Even with no prompt rule, an expanded push never rides an allow.
+			const allowOnly = { "bash.patterns": [{ match: "git push origin *", approval: "allow" }] };
+			for (const command of ["git push origin $BRANCH", "git -C repo push origin ${BRANCH}"]) {
+				expect(policyOf(bashApproval(command, allowOnly))).not.toBe("allow");
+			}
+		});
+
+		it("never lets expansion ride an allow for shells, interpreters or shell builtins", () => {
+			const anything = { "bash.patterns": [{ match: "*", approval: "allow" }] };
+			for (const command of ["bash $SCRIPT", "sh -c $X", "env $X", "eval $X", "source $FILE", "sudo ls $DIR"]) {
+				expect(policyOf(bashApproval(command, anything))).not.toBe("allow");
+			}
+		});
+
+		it("keeps deny rules and critical patterns ahead of the relaxed allow", () => {
+			const rules = {
+				"bash.patterns": [
+					{ match: "rm *", approval: "allow" },
+					{ match: "rm -rf *", approval: "deny" },
+				],
+			};
+			expect(bashApproval("rm -rf $HOME/x", rules)).toMatchObject({ policy: "deny" });
+			expect(bashApproval("rm -f $TMPDIR/x", rules)).toEqual(ALLOW);
+			expect(bashApproval("sudo rm $X", { "bash.patterns": [{ match: "sudo *", approval: "allow" }] })).toEqual({
+				tier: "exec",
+				override: true,
+				reason: "Critical pattern detected",
+			});
+		});
+	});
+
+	describe("quoted multi-line arguments", () => {
+		const settingsOverrides = {
+			"bash.patterns": [
+				{ match: "bd comments add *", approval: "allow" },
+				{ match: "git *", approval: "allow" },
+				{ match: "rm *", approval: "deny" },
+				{ match: "git push *", approval: "prompt" },
+			],
+		};
+
+		it("reads a quoted multi-line body as one argument", () => {
+			for (const command of [
+				'bd comments add bd-123 "Line one.\nLine two.\n-> see the - parse code here\n| a | b |"',
+				"bd comments add bd-123 'first; second\n-> third & fourth\n(done) > next'",
+				'bd comments add bd-123 "Fixed the -e case and the -c one; tests pass"',
+			]) {
+				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("does not let body text that names a denied or prompting command trigger it", () => {
+			expect(
+				bashApproval('bd comments add bd-1 "next:\nrm -rf build\ngit push origin main"', settingsOverrides),
+			).toEqual(ALLOW);
+		});
+
+		it("still flags real reinterpreting options and real control outside quotes", () => {
+			for (const command of [
+				"git -c alias.x='!touch /tmp/pwn; printf ok' x",
+				'git -c alias.x="!touch /tmp/pwn\nprintf ok" x',
+				"git --exec-path 'x' -c 'core.pager=less; rm x' log",
+				'bd comments add bd-1 "body"\nrm -rf x',
+				'bd comments add bd-1 "body"; rm x',
+				'bd comments add bd-1 "unterminated',
+				'bd comments add bd-1 "uses `date` here"',
+				'bd comments add bd-1 "uses $(date) here"',
+			]) {
+				expect(policyOf(bashApproval(command, settingsOverrides))).not.toBe("allow");
+			}
+		});
+	});
+
+	describe("bash -c wrappers", () => {
+		const settingsOverrides = {
+			"bash.patterns": [
+				{ match: "git status*", approval: "allow" },
+				{ match: "gh api *", approval: "allow" },
+				{ match: "git push *", approval: "prompt" },
+				{ match: "rm -rf *", approval: "deny" },
+			],
+		};
+
+		it("judges an allowed command wrapped in bash -c / sh -c by the same rules", () => {
+			for (const command of [
+				'bash -c "git status --short"',
+				"sh -c 'git status'",
+				"/bin/bash -c 'gh api repos/x/y'",
+				"zsh -c 'gh api \"repos/$REPO/pulls\"'",
+				`bash -c "sh -c 'git status'"`,
+			]) {
+				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("applies prompt, deny and critical rules to the inner script", () => {
+			expect(bashApproval("bash -c 'git push origin main'", settingsOverrides)).toMatchObject({
+				policy: "prompt",
+			});
+			expect(bashApproval("sh -c 'rm -rf build'", settingsOverrides)).toMatchObject({ policy: "deny" });
+			expect(bashApproval(`bash -c "sh -c 'rm -rf build'"`, settingsOverrides)).toMatchObject({ policy: "deny" });
+			expect(bashApproval("bash -c 'sudo rm x'", settingsOverrides)).toMatchObject({
+				reason: "Critical pattern detected",
+			});
+		});
+
+		it("keeps the prompt when the inner script is unbound or cannot be parsed", () => {
+			for (const command of [
+				"bash -c 'whoami'",
+				'bash -c "git status $(rm x)"',
+				'bash -c "git status $X"',
+				"bash -c 'git status' extra",
+				"bash -lc 'git status'",
+				"bash -c 'git status' > out",
+				"bash -c 'git status'; rm x",
+				"bash -c 'git status'\"x\"",
+				"bash -c git status",
+				"bash -c 'git status",
+				"bash -c 'git status; rm x'",
+				"python3 -c 'git status'",
+				"bash -x -c 'git status'",
+			]) {
+				expect(policyOf(bashApproval(command, settingsOverrides))).not.toBe("allow");
+			}
+		});
+
+		it("stops at the nesting bound", () => {
+			// Three wrappers are looked through; a fourth keeps the wrapper's decision.
+			expect(bashApproval('bash -c "bash -c \\"bash -c \'git status\'\\""', settingsOverrides)).toEqual(ALLOW);
+			expect(
+				policyOf(
+					bashApproval('bash -c "bash -c \\"bash -c \\\\\\"bash -c \'git status\'\\\\\\"\\""', settingsOverrides),
+				),
+			).not.toBe("allow");
+		});
+	});
+});
+
 describe("resolveApprovalFromContext fail-closed default", () => {
 	it("fails closed to always-ask with no grant when context is missing", () => {
 		expect(resolveApprovalFromContext(undefined)).toEqual({ approvalMode: "always-ask", userPolicies: {} });

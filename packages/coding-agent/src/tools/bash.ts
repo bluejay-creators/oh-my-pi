@@ -49,7 +49,14 @@ import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { resolveInlineByteCapBudget } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
-import { extractLeadingCdTarget, extractLiteralAndChainSegments, tokenizeShellSegments } from "./shell-tokenize";
+import {
+	extractLeadingCdTarget,
+	extractLiteralAndChainSegments,
+	extractShellCScript,
+	SHELL_INTERPRETER_COMMANDS,
+	SHELL_STATEFUL_COMMANDS,
+	tokenizeShellSegments,
+} from "./shell-tokenize";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
@@ -91,9 +98,132 @@ const BASH_APPROVAL_SHELL_CONTROL_CHARS: Record<string, true> = {
 	"(": true,
 	")": true,
 };
-const BASH_APPROVAL_REINTERPRETED_ARGUMENT_RE = /(?:^|[ \t])(?:-[^-]*[ce]|--(?:command|eval))(?:[= \t]|$)/u;
+const BASH_APPROVAL_REINTERPRET_OPTION_RE = /^(?:-[^-\s=]*[ce](?:=[\s\S]*)?|--(?:command|eval)(?:=[\s\S]*)?)$/u;
+const BASH_APPROVAL_PLAIN_PARAMETER_RE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/u;
+const BASH_APPROVAL_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
 
+interface BashApprovalWord {
+	/** Index of the word's first character in the command. */
+	start: number;
+	/** Quote-removed text; a plain parameter expansion stays as its literal `$NAME`. */
+	value: string;
+	/** The word holds at least one plain parameter expansion (`$NAME`, `${NAME}`). */
+	expands: boolean;
+}
+
+/**
+ * Scans one simple command for allow-rule matching. Returns `undefined` when the
+ * line holds unquoted shell control (operators, redirects, newlines, subshells),
+ * command substitution, backticks, a non-plain parameter form (`${X:-y}`, `$1`,
+ * `$@`, `$((...))`, `$'...'`) or an unterminated quote. Otherwise returns its
+ * words and whether control characters appear as quoted or escaped data.
+ */
+function scanBashApprovalWords(command: string): { words: BashApprovalWord[]; quotedControl: boolean } | undefined {
+	const words: BashApprovalWord[] = [];
+	let word: BashApprovalWord | undefined;
+	let quote: "'" | '"' | undefined;
+	let quotedControl = false;
+	const begin = (index: number): BashApprovalWord => {
+		word ??= { start: index, value: "", expands: false };
+		return word;
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			else {
+				if (Object.hasOwn(BASH_APPROVAL_SHELL_CONTROL_CHARS, ch)) quotedControl = true;
+				begin(i).value += ch;
+			}
+			continue;
+		}
+		if (ch === "\\") {
+			const escaped = command[i + 1];
+			if (escaped === undefined) return undefined;
+			if (Object.hasOwn(BASH_APPROVAL_SHELL_CONTROL_CHARS, escaped)) quotedControl = true;
+			begin(i).value += quote === '"' && !'"\\$`\n'.includes(escaped) ? `\\${escaped}` : escaped;
+			i++;
+			continue;
+		}
+		if (ch === "$") {
+			const plain = BASH_APPROVAL_PLAIN_PARAMETER_RE.exec(command.slice(i));
+			if (!plain) return undefined;
+			const current = begin(i);
+			current.value += plain[0];
+			current.expands = true;
+			i += plain[0].length - 1;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = undefined;
+			else if (ch === "`") return undefined;
+			else {
+				if (Object.hasOwn(BASH_APPROVAL_SHELL_CONTROL_CHARS, ch)) quotedControl = true;
+				begin(i).value += ch;
+			}
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			begin(i);
+			quote = ch;
+			continue;
+		}
+		if (Object.hasOwn(BASH_APPROVAL_SHELL_CONTROL_CHARS, ch)) return undefined;
+		if (ch === " " || ch === "\t") {
+			if (word) words.push(word);
+			word = undefined;
+			continue;
+		}
+		begin(i).value += ch;
+	}
+	if (quote) return undefined;
+	if (word) words.push(word);
+	return { words, quotedControl };
+}
+
+/**
+ * True when an allow rule must not vouch for `command`: shell control syntax
+ * could make the line run something other than the literal command the rule
+ * names.
+ *
+ * Quoted strings, including multi-line ones, are single arguments: their
+ * control characters matter only when a real `-c`/`-e`/`--command`/`--eval`
+ * option word could hand them to another interpreter (`sh -c "a; b"`,
+ * `git -c alias.x='!a; b'`). A plain parameter expansion (`$NAME`, `${NAME}`)
+ * in an argument is tolerated, as in `gh api "repos/$REPO/pulls"`; it still
+ * counts as control in the command word or a leading assignment, in any word of
+ * a shell, interpreter or shell-builtin command, anywhere in a `git push`, and
+ * on a line that also carries quoted control text.
+ */
 function hasBashApprovalShellControl(command: string): boolean {
+	const scan = scanBashApprovalWords(command);
+	if (!scan) return true;
+	const { words, quotedControl } = scan;
+	if (quotedControl && words.some(word => BASH_APPROVAL_REINTERPRET_OPTION_RE.test(word.value))) return true;
+	if (!words.some(word => word.expands)) return false;
+	// An expanded word could itself become a `-c` option for quoted control text.
+	if (quotedControl) return true;
+	const commandIndex = words.findIndex(word => !BASH_APPROVAL_ASSIGNMENT_RE.test(command.slice(word.start)));
+	if (commandIndex < 0) return true;
+	if (words.slice(0, commandIndex + 1).some(word => word.expands)) return true;
+	const executable = words[commandIndex].value;
+	const commandName = executable.slice(executable.lastIndexOf("/") + 1);
+	if (Object.hasOwn(SHELL_INTERPRETER_COMMANDS, commandName) || SHELL_STATEFUL_COMMANDS.has(commandName)) return true;
+	// Push destinations stay literal: an expanded remote or refspec always prompts.
+	if (commandName === "git" && words.slice(commandIndex + 1).some(word => word.value === "push")) return true;
+	return false;
+}
+
+const BASH_APPROVAL_LEGACY_REINTERPRETED_ARGUMENT_RE = /(?:^|[ \t])(?:-[^-]*[ce]|--(?:command|eval))(?:[= \t]|$)/u;
+
+/**
+ * The pre-relaxation reading of {@link hasBashApprovalShellControl}: any `$` is
+ * expansion, and any `-c`/`-e`-looking text anywhere in the line (quoted data
+ * included) is an option that reinterprets quoted control characters. An allow
+ * rule that matches only under the relaxed reading must not outrank a deny or
+ * prompt rule that this reading would have let win.
+ */
+function hasLegacyBashApprovalShellControl(command: string): boolean {
 	let quote: "'" | '"' | undefined;
 	let hasReinterpretableShellControl = false;
 	for (let i = 0; i < command.length; i++) {
@@ -134,8 +264,11 @@ function hasBashApprovalShellControl(command: string): boolean {
 	}
 	// Options such as `git -c alias.x='!...'` and `sh -c "..."` reinterpret
 	// otherwise literal quoted or escaped arguments as executable code.
-	return hasReinterpretableShellControl && BASH_APPROVAL_REINTERPRETED_ARGUMENT_RE.test(command);
+	return hasReinterpretableShellControl && BASH_APPROVAL_LEGACY_REINTERPRETED_ARGUMENT_RE.test(command);
 }
+
+/** How many nested `bash -c` wrappers approval looks through before keeping the wrapper's decision. */
+const BASH_APPROVAL_SHELL_C_MAX_DEPTH = 3;
 
 const BASH_PATTERN_APPROVAL_VALUES = new Set(["allow", "deny", "prompt"]);
 
@@ -314,7 +447,14 @@ function findBashApprovalPatternRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
 ): BashApprovalPatternRule | undefined {
-	return rules.find(rule => bashApprovalRuleMatches(command, rule));
+	const rule = rules.find(candidate => bashApprovalRuleMatches(command, candidate));
+	if (rule?.approval !== "allow" || !hasLegacyBashApprovalShellControl(command)) return rule;
+	// The allow matches only because quoted data or a plain argument expansion is
+	// no longer read as control. Before that, no allow rule could match this line,
+	// so any deny or prompt rule that matches still wins, wherever it is listed.
+	return (
+		rules.find(candidate => candidate.approval !== "allow" && bashApprovalRuleMatches(command, candidate)) ?? rule
+	);
 }
 
 async function saveBashOriginalArtifact(session: ToolSession, originalText: string): Promise<string | undefined> {
@@ -513,7 +653,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly readsSkillUris = true;
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawCommand = (args as Partial<BashToolInput>).command;
-		const command = typeof rawCommand === "string" ? rawCommand : "";
+		return this.#commandApproval(typeof rawCommand === "string" ? rawCommand : "", 0);
+	};
+
+	/**
+	 * Approval for one command line. A line no rule binds that is exactly
+	 * `bash -c 'SCRIPT'` (or `sh`/`dash`/`zsh`) is judged by its script, by the
+	 * same rules, up to {@link BASH_APPROVAL_SHELL_C_MAX_DEPTH} wrappers deep. Deny,
+	 * prompt, allow and critical matches on the wrapper line itself still decide
+	 * first; a script that cannot be extracted keeps the wrapper's own decision.
+	 */
+	#commandApproval(command: string, depth: number): ToolApprovalDecision {
+		const decision = this.#lineApproval(command);
+		if (decision !== "exec" || depth >= BASH_APPROVAL_SHELL_C_MAX_DEPTH) return decision;
+		const script = extractShellCScript(command);
+		return script === undefined ? decision : this.#commandApproval(script, depth + 1);
+	}
+
+	#lineApproval(command: string): ToolApprovalDecision {
 		const patternRules = getBashApprovalPatternRules(cfgBashPatterns.get(this.session.settings));
 		const shell = cfgBashAllowCompoundCommands.get(this.session.settings)
 			? this.session.settings.getShellConfig().shell
@@ -595,7 +752,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		return "exec";
-	};
+	}
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const rawCommand = (args as Partial<BashToolInput>).command;
 		const command = typeof rawCommand === "string" ? rawCommand : "(missing)";

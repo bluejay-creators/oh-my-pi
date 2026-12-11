@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { extractLeadingCdTarget, lexShellCommand, readShellWord } from "@oh-my-pi/pi-coding-agent/tools/shell-tokenize";
+import {
+	extractLeadingCdTarget,
+	extractShellCScript,
+	lexShellCommand,
+	readShellWord,
+} from "@oh-my-pi/pi-coding-agent/tools/shell-tokenize";
 
 describe("lexShellCommand", () => {
 	it("splits words from separators, keeping verbatim spelling beside the quote-removed value", () => {
@@ -122,5 +127,41 @@ describe("readShellWord", () => {
 	it("returns undefined for empty or all-whitespace input", () => {
 		expect(readShellWord("")).toBeUndefined();
 		expect(readShellWord("   ")).toBeUndefined();
+	});
+});
+
+describe("extractShellCScript", () => {
+	it("returns the script of an exact shell -c wrapper", () => {
+		expect(extractShellCScript("bash -c 'git status; echo $HOME'")).toBe("git status; echo $HOME");
+		expect(extractShellCScript('sh -c "git log --oneline -1"')).toBe("git log --oneline -1");
+		expect(extractShellCScript('/usr/bin/zsh\t-c  "say \\"hi\\" \\\\ \\$x"')).toBe('say "hi" \\ $x');
+		expect(extractShellCScript("dash -c 'line one\nline two'")).toBe("line one\nline two");
+	});
+
+	it("declines every other shape", () => {
+		for (const command of [
+			"bash -c",
+			"bash -c ''x",
+			"bash -c 'a' b",
+			"bash -lc 'a'",
+			"bash -x -c 'a'",
+			"bash -c a",
+			'bash -c "a $X"',
+			'bash -c "a `b`"',
+			"bash -c \"a\"'b'",
+			'bash -c "a\\\nb"',
+			"bash -c 'a' > out",
+			"bash -c 'a' # c",
+			"bash -c 'a'; b",
+			"bash -c 'a' && b",
+			"bash -c 'a\n",
+			"\nbash -c 'a'",
+			"python3 -c 'a'",
+			"'bash' -c 'a'",
+			"$SHELL -c 'a'",
+			"env bash -c 'a'",
+		]) {
+			expect(extractShellCScript(command)).toBeUndefined();
+		}
 	});
 });
