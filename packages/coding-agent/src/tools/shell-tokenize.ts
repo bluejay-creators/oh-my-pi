@@ -115,7 +115,7 @@ interface LiteralShellCommandSegment {
 	/** Literal argv after shell quote removal. */
 	argv: string[];
 }
-const SHELL_STATEFUL_COMMANDS = new Set([
+export const SHELL_STATEFUL_COMMANDS: ReadonlySet<string> = new Set([
 	"!",
 	".",
 	// Bash test -v evaluates array subscripts, including command substitutions.
@@ -210,7 +210,7 @@ const SHELL_STATEFUL_COMMANDS = new Set([
 	"while",
 ]);
 
-const SHELL_INTERPRETER_COMMANDS: Record<string, true> = {
+export const SHELL_INTERPRETER_COMMANDS: Readonly<Record<string, true>> = {
 	ash: true,
 	bash: true,
 	busybox: true,
@@ -659,4 +659,63 @@ export function readShellWord(text: string): { value: string; rest: string } | "
 	}
 	if (inSingle || inDouble) return "unterminated";
 	return { value, rest: text.slice(i).trim() };
+}
+
+/** Shells whose `-c SCRIPT` form runs SCRIPT with the same POSIX grammar the approval parser reads. */
+const SHELL_C_WRAPPERS: Record<string, true> = { bash: true, dash: true, sh: true, zsh: true };
+
+/**
+ * Returns the script of an exact `bash -c 'SCRIPT'` (or `sh`/`dash`/`zsh`) line, so approval can
+ * judge the command the wrapper runs instead of the wrapper.
+ *
+ * Only one shape qualifies: a literal shell name (optionally a plain path), the lone option `-c`,
+ * and one wholly single-quoted or double-quoted script with no expansion, separated by spaces or
+ * tabs and nothing else. Anything else (extra options or arguments, redirects, operators,
+ * comments, `$`/backticks in a double-quoted script, which the outer shell would expand,
+ * concatenated or unterminated quotes, backslash-newline) returns `undefined`, and callers keep
+ * their existing decision for the whole line.
+ */
+export function extractShellCScript(command: string): string | undefined {
+	const tokens = lexShellCommand(command);
+	const words: Array<{ raw: string; value: string }> = [];
+	for (const token of tokens) {
+		if (token.kind === "separator") {
+			if (!/^[ \t]*$/u.test(token.raw)) return undefined;
+			continue;
+		}
+		words.push(token);
+	}
+	if (words.length !== 3) return undefined;
+	const [shell, option, script] = words;
+	if (!/^[A-Za-z0-9_./-]+$/u.test(shell.raw)) return undefined;
+	const shellName = shell.raw.slice(shell.raw.lastIndexOf("/") + 1);
+	if (!Object.hasOwn(SHELL_C_WRAPPERS, shellName)) return undefined;
+	if (option.raw !== "-c") return undefined;
+	const raw = script.raw;
+	if (raw.length < 2) return undefined;
+	if (raw.startsWith("'")) {
+		// One single-quoted span: no quote inside, closed by the last character.
+		if (!raw.endsWith("'") || raw.slice(1, -1).includes("'")) return undefined;
+		return raw.slice(1, -1);
+	}
+	if (!raw.startsWith('"') || !raw.endsWith('"')) return undefined;
+	let value = "";
+	for (let i = 1; i < raw.length - 1; i++) {
+		const ch = raw[i];
+		// The outer shell would expand these before the wrapper sees the script.
+		if (ch === "$" || ch === "`") return undefined;
+		// A second unescaped quote means concatenated words, not one span.
+		if (ch === '"') return undefined;
+		if (ch === "\\") {
+			const next = raw[i + 1];
+			if (i + 1 >= raw.length - 1 || next === "\n" || next === "\r") return undefined;
+			if (next === '"' || next === "\\" || next === "$" || next === "`") {
+				value += next;
+				i++;
+				continue;
+			}
+		}
+		value += ch;
+	}
+	return value;
 }
