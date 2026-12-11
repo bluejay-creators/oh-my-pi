@@ -1091,14 +1091,13 @@ describe("bash approval parser false positives", () => {
 			],
 		};
 
-		it("allows a read-only GET whose URL holds $VAR or ${VAR}", () => {
+		it("allows a read-only GET whose quoted URL holds $VAR or ${VAR}", () => {
 			for (const command of [
 				'gh api "repos/$OWNER/$REPO/pulls"',
-				"gh api repos/$OWNER/$REPO/pulls",
 				'gh api "repos/${OWNER}/${REPO}/pulls?state=open"',
 				'curl -s "https://api.github.com/repos/$REPO/issues"',
 				'curl -s "$URL"',
-				"git log --oneline $BASE..HEAD",
+				'git log --oneline "$BASE..HEAD"',
 			]) {
 				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
 			}
@@ -1106,6 +1105,12 @@ describe("bash approval parser false positives", () => {
 
 		it("still treats substitution, non-plain parameters and command-position variables as control", () => {
 			for (const command of [
+				// Unquoted expansions word-split and glob, so they stay control.
+				"gh api repos/$OWNER/$REPO/pulls",
+				"git log --oneline $BASE..HEAD",
+				"gh api repos/$REPO",
+				'gh api "repos/$IFS/pulls"',
+				'gh api "repos/${IFS}x"',
 				'gh api "repos/$(cat repo)/pulls"',
 				"gh api repos/`cat repo`/pulls",
 				'gh api "repos/`cat repo`/pulls"',
@@ -1128,8 +1133,39 @@ describe("bash approval parser false positives", () => {
 			}
 		});
 
+		it("does not let $IFS word-splitting slip past literal prompt rules", () => {
+			// Rules shaped like the live set: a literal prompt for the mutating form, then a broad allow.
+			const rules = {
+				"bash.patterns": [
+					{ match: "ghx run * -- api * -X*", approval: "prompt" },
+					{ match: "git -C * * remote", approval: "prompt" },
+					{ match: "ghx run * -- api *repos/*", approval: "allow" },
+					{ match: "git -C * remote", approval: "allow" },
+				],
+			};
+			for (const command of [
+				"ghx run personal -- api repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE",
+				"ghx run personal -- api repos/o/r/git/refs/heads/main$IFS-X${IFS}DELETE",
+				'ghx run personal -- api "repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE"',
+				"git -C .${IFS}push${IFS}origin${IFS}HEAD:main remote",
+				"git -C .$IFS'push'$IFS'origin' remote",
+				"ghx run personal -- api repos/o/r/git/refs/heads/$REF",
+				"bash -c 'ghx run personal -- api repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE'",
+				"sh -c 'git -C .${IFS}push${IFS}origin${IFS}HEAD:main remote'",
+				`bash -c "sh -c 'ghx run personal -- api repos/o/r/git/refs/heads/main\${IFS}-X\${IFS}DELETE'"`,
+			]) {
+				expect(policyOf(bashApproval(command, rules))).not.toBe("allow");
+			}
+			// The literal forms prompt, and quoted plain variables still pass.
+			expect(bashApproval("ghx run personal -- api repos/o/r/git/refs/heads/main -X DELETE", rules)).toMatchObject({
+				policy: "prompt",
+			});
+			expect(bashApproval('ghx run personal -- api "repos/o/r/git/refs/heads/$REF"', rules)).toEqual(ALLOW);
+			expect(bashApproval("bash -c 'ghx run personal -- api \"repos/o/r/pulls/$N\"'", rules)).toEqual(ALLOW);
+		});
+
 		it("keeps a matching prompt rule ahead of an earlier allow rule", () => {
-			expect(bashApproval("gh api repos/$REPO -X DELETE", settingsOverrides)).toMatchObject({
+			expect(bashApproval('gh api "repos/$REPO" -X DELETE', settingsOverrides)).toMatchObject({
 				policy: "prompt",
 				reason: "Prompt required by bash pattern: gh api * -X*",
 			});
@@ -1168,7 +1204,7 @@ describe("bash approval parser false positives", () => {
 				],
 			};
 			expect(bashApproval("rm -rf $HOME/x", rules)).toMatchObject({ policy: "deny" });
-			expect(bashApproval("rm -f $TMPDIR/x", rules)).toEqual(ALLOW);
+			expect(bashApproval('rm -f "$TMPDIR/x"', rules)).toEqual(ALLOW);
 			expect(bashApproval("sudo rm $X", { "bash.patterns": [{ match: "sudo *", approval: "allow" }] })).toEqual({
 				tier: "exec",
 				override: true,

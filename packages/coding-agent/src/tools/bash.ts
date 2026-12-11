@@ -100,6 +100,8 @@ const BASH_APPROVAL_SHELL_CONTROL_CHARS: Record<string, true> = {
 };
 const BASH_APPROVAL_REINTERPRET_OPTION_RE = /^(?:-[^-\s=]*[ce](?:=[\s\S]*)?|--(?:command|eval)(?:=[\s\S]*)?)$/u;
 const BASH_APPROVAL_PLAIN_PARAMETER_RE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/u;
+/** `IFS` and its relatives stay control even quoted: their values are separators by design. */
+const BASH_APPROVAL_IFS_PARAMETER_RE = /^\$\{?IFS/u;
 const BASH_APPROVAL_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
 
 interface BashApprovalWord {
@@ -114,8 +116,9 @@ interface BashApprovalWord {
 /**
  * Scans one simple command for allow-rule matching. Returns `undefined` when the
  * line holds unquoted shell control (operators, redirects, newlines, subshells),
- * command substitution, backticks, a non-plain parameter form (`${X:-y}`, `$1`,
- * `$@`, `$((...))`, `$'...'`) or an unterminated quote. Otherwise returns its
+ * command substitution, backticks, any unquoted `$`, a non-plain parameter form
+ * (`${X:-y}`, `$1`, `$@`, `$((...))`, `$'...'`), an `IFS` parameter or an
+ * unterminated quote. Otherwise returns its
  * words and whether control characters appear as quoted or escaped data.
  */
 function scanBashApprovalWords(command: string): { words: BashApprovalWord[]; quotedControl: boolean } | undefined {
@@ -146,8 +149,11 @@ function scanBashApprovalWords(command: string): { words: BashApprovalWord[]; qu
 			continue;
 		}
 		if (ch === "$") {
+			// Unquoted, any expansion word-splits and globs (`main${IFS}-X${IFS}DELETE`
+			// becomes three arguments), so only a double-quoted plain parameter is data.
+			if (quote !== '"') return undefined;
 			const plain = BASH_APPROVAL_PLAIN_PARAMETER_RE.exec(command.slice(i));
-			if (!plain) return undefined;
+			if (!plain || BASH_APPROVAL_IFS_PARAMETER_RE.test(plain[0])) return undefined;
 			const current = begin(i);
 			current.value += plain[0];
 			current.expands = true;
@@ -189,8 +195,9 @@ function scanBashApprovalWords(command: string): { words: BashApprovalWord[]; qu
  * Quoted strings, including multi-line ones, are single arguments: their
  * control characters matter only when a real `-c`/`-e`/`--command`/`--eval`
  * option word could hand them to another interpreter (`sh -c "a; b"`,
- * `git -c alias.x='!a; b'`). A plain parameter expansion (`$NAME`, `${NAME}`)
- * in an argument is tolerated, as in `gh api "repos/$REPO/pulls"`; it still
+ * `git -c alias.x='!a; b'`). A double-quoted plain parameter expansion
+ * (`"$NAME"`, `"${NAME}"`) in an argument is tolerated, as in
+ * `gh api "repos/$REPO/pulls"`; unquoted it word-splits and stays control. It still
  * counts as control in the command word or a leading assignment, in any word of
  * a shell, interpreter or shell-builtin command, anywhere in a `git push`, and
  * on a line that also carries quoted control text.
