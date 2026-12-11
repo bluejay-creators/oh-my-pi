@@ -1,0 +1,53 @@
+# PR check for our fork (Cloud Build trigger oh-my-pi-pr, us-west1, SA cb-test: logs only; defined in
+# bluejay-creators/setup infra/deploy as a test-only repo, on PRs into our main only, ADR 47). No secrets, no deploy.
+# Upstream's GitHub Actions (.github/workflows) are a separate thing and do not run for this fork.
+steps:
+  - id: gate
+    # Drafts get no CI, the same gate as agent-runtime's cloudbuild/pr.yaml (Jubin, 2026-12-06: "CI back on the free
+    # default machine, with draft PRs skipped"). A draft build FAILS on purpose, in seconds: a green check on a draft
+    # head would let that head merge untested once the PR is marked ready, since Cloud Build starts no build on
+    # ready_for_review. To get CI on it, run `pr-ready oh-my-pi <n>` (setup bin/pr-ready).
+    # Upstream sync branches (head upstream/*, upstream-*, sync/*, sync-*) are not tested here (ADR 47: CI only for our
+    # own changes): the check passes at once with a note, and the tests step sees the marker and does nothing.
+    name: python:3.12@sha256:5411fa1b302c43f510324381162b5f5d0d93b9ee2af538f09d944f0d290ee3cb
+    entrypoint: bash
+    args:
+      - -euc
+      - |
+        if [ "$_PR_DRAFT" = "true" ]; then
+          echo "PR #$_PR_NUMBER is a draft: tests not run. This check fails on purpose, so a draft head never shows green."
+          echo "To run CI: pr-ready oh-my-pi $_PR_NUMBER (marks it ready, then closes and reopens it so the trigger fires; setup bin/pr-ready)."
+          exit 1
+        fi
+        case "$_HEAD_BRANCH" in
+          upstream/*|upstream-*|sync/*|sync-*)
+            echo "head '$_HEAD_BRANCH' is an upstream sync branch: not tested here (ADR 47)."
+            touch .ci-skip
+            exit 0
+            ;;
+        esac
+        echo "not a draft (draft flag: '$_PR_DRAFT'), head '$_HEAD_BRANCH': running the checks"
+  - id: tests
+    # python:3.12 (git, bash, curl), pinned by digest, the image agent-runtime's PR check uses. The step is
+    # cloudbuild/ci.sh; its header says what it installs and runs.
+    name: python:3.12@sha256:5411fa1b302c43f510324381162b5f5d0d93b9ee2af538f09d944f0d290ee3cb
+    entrypoint: bash
+    args:
+      - -euc
+      - |
+        if [ -e .ci-skip ]; then echo "upstream sync branch: skipped (see the gate step)"; exit 0; fi
+        exec cloudbuild/ci.sh
+
+# The default machine (e2-standard-2, 2 vCPUs, 8 GB) is the only one inside Cloud Build's free build-minutes; no
+# machineType on purpose (Jubin, 2026-12-06). Measured 2026-12-10 in this image on 2 pinned desktop cores and 8 GB:
+# the whole tests step took 1182s (about 3 minutes of setup, install and check:ts, then test:ts). A Cloud Build vCPU
+# is slower than a desktop core, so the timeout is about 3 times that.
+timeout: 3600s
+options:
+  # Required: cb-test cannot write to the default logs bucket.
+  logging: CLOUD_LOGGING_ONLY
+  # _PR_DRAFT is a payload binding, resolved only on a pull_request event. A build started any other way has none and
+  # fails with INVALID_ARGUMENT before any step: never green, so push instead.
+  substitutionOption: ALLOW_LOOSE
+substitutions:
+  _PR_DRAFT: $(pull_request.pull_request.draft)
