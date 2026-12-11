@@ -92,6 +92,30 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * Unset on legacy credentials minted before issue #3502's fix.
 	 */
 	authorizationUrl?: string;
+	/**
+	 * Dynamic client registration that issued {@link clientId}. Unset for
+	 * configured clients and for DCR clients stored before registrations were
+	 * recorded; such legacy rows are not proof that the cached client is fresh.
+	 */
+	registration?: MCPOAuthClientRegistration;
+}
+
+/**
+ * Identity of a dynamically registered OAuth client: the registration
+ * endpoint that issued it and the RFC 7591 client metadata it was registered
+ * with. Holds no client secret.
+ */
+export interface MCPOAuthClientRegistration {
+	endpoint: string;
+	/** Canonical JSON of the registered client metadata. */
+	identity: string;
+}
+
+/** A previously registered client offered for reuse by {@link MCPOAuthFlow}. */
+export interface MCPOAuthCachedClient {
+	clientId: string;
+	clientSecret?: string;
+	registration: MCPOAuthClientRegistration;
 }
 
 const DEFAULT_PORT = 3000;
@@ -312,6 +336,12 @@ export interface MCPOAuthConfig {
 	clientId?: string;
 	/** Client secret (optional for PKCE flows) */
 	clientSecret?: string;
+	/**
+	 * Previously registered client. Reused only when no {@link clientId} is
+	 * configured and the client metadata this flow would register matches the
+	 * recorded registration; otherwise the flow registers a fresh client.
+	 */
+	cachedClient?: MCPOAuthCachedClient;
 	/** OAuth scopes (space-separated) */
 	scopes?: string;
 	/**
@@ -347,6 +377,7 @@ export interface MCPOAuthConfig {
 export class MCPOAuthFlow extends OAuthCallbackFlow {
 	#resolvedClientId?: string;
 	#registeredClientSecret?: string;
+	#registration?: MCPOAuthClientRegistration;
 	#codeVerifier?: string;
 	#fetch: FetchImpl;
 	#resource?: string;
@@ -398,6 +429,11 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	get registeredClientSecret(): string | undefined {
 		return this.#registeredClientSecret;
 	}
+
+	/** Registration behind {@link resolvedClientId}, when it was dynamically registered. */
+	get registration(): MCPOAuthClientRegistration | undefined {
+		return this.#registration;
+	}
 	get resource(): string | undefined {
 		return this.#resource;
 	}
@@ -413,7 +449,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
 		if (!this.#resolvedClientId) {
-			await this.#tryRegisterClient(redirectUri);
+			await this.#resolveRegisteredClient(redirectUri);
 			// `unapproved_client` explicitly establishes that registration cannot
 			// produce the required client id. Other DCR failures stay on the
 			// clientless probe path because they may be transient or caused by
@@ -585,6 +621,10 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	}
 
 	#resolveClientId(config: MCPOAuthConfig): string | undefined {
+		// A cached registration outranks a client id embedded in the
+		// authorization URL, as the stored client did before registrations were
+		// recorded; it is resolved (or replaced) in #resolveRegisteredClient.
+		if (config.cachedClient && !config.clientId?.trim()) return undefined;
 		return staticClientIdFromConfig(config);
 	}
 	#resourceFromAuthorizationUrl(authorizationUrl: string): string | undefined {
@@ -607,6 +647,59 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	}
 
 	/**
+	 * Resolve the client for a flow with no configured client_id: reuse the
+	 * cached registration when its endpoint and client metadata still match
+	 * what this flow would register, otherwise register a fresh client.
+	 */
+	async #resolveRegisteredClient(redirectUri: string): Promise<void> {
+		const cached = this.config.cachedClient;
+		const registrationEndpoint = this.config.registrationUrl ?? (await this.#resolveRegistrationEndpoint());
+		if (!registrationEndpoint) {
+			// No registration endpoint to re-register against: keep the cached
+			// client rather than probing clientless.
+			if (cached) this.#adoptClient(cached);
+			return;
+		}
+		const registrationBody = this.#registrationBody(redirectUri);
+		const registration = { endpoint: registrationEndpoint, identity: JSON.stringify(registrationBody) };
+		if (
+			cached &&
+			cached.registration.endpoint === registration.endpoint &&
+			cached.registration.identity === registration.identity
+		) {
+			this.#adoptClient(cached);
+			return;
+		}
+		await this.#tryRegisterClient(registration, registrationBody);
+	}
+
+	#adoptClient(client: MCPOAuthCachedClient): void {
+		this.#resolvedClientId = client.clientId;
+		this.#registeredClientSecret = client.clientSecret;
+		this.#registration = client.registration;
+	}
+
+	/**
+	 * RFC 7591 client metadata. Its JSON is the registered client identity, so
+	 * keep it deterministic and free of per-run values (version, session, model).
+	 */
+	#registrationBody(redirectUri: string): Record<string, unknown> {
+		const registrationBody: Record<string, unknown> = {
+			client_name: "oh-my-pi",
+			redirect_uris: [redirectUri],
+			grant_types: ["authorization_code", "refresh_token"],
+			response_types: ["code"],
+			token_endpoint_auth_method: "none",
+			application_type: "native",
+		};
+		const scope = this.config.scopes?.trim();
+		if (scope) {
+			registrationBody.scope = scope;
+		}
+		return registrationBody;
+	}
+
+	/**
 	 * Try OAuth dynamic client registration when provider requires a client_id.
 	 *
 	 * Records rejection details on {@link #registrationFailure} so that when
@@ -620,23 +713,12 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	 * providers that bind DCR clients to registered scopes only (e.g. Clerk)
 	 * accept the later authorize request for the same scope set.
 	 */
-	async #tryRegisterClient(redirectUri: string): Promise<void> {
-		const registrationEndpoint = this.config.registrationUrl ?? (await this.#resolveRegistrationEndpoint());
-		if (!registrationEndpoint) return;
-
+	async #tryRegisterClient(
+		registration: MCPOAuthClientRegistration,
+		registrationBody: Record<string, unknown>,
+	): Promise<void> {
+		const registrationEndpoint = registration.endpoint;
 		try {
-			const registrationBody: Record<string, unknown> = {
-				client_name: "oh-my-pi",
-				redirect_uris: [redirectUri],
-				grant_types: ["authorization_code", "refresh_token"],
-				response_types: ["code"],
-				token_endpoint_auth_method: "none",
-				application_type: "native",
-			};
-			const scope = this.config.scopes?.trim();
-			if (scope) {
-				registrationBody.scope = scope;
-			}
 			const response = await this.#fetch(registrationEndpoint, {
 				method: "POST",
 				headers: {
@@ -664,6 +746,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 			const clientId = data.client_id?.trim();
 			if (clientId) {
 				this.#resolvedClientId = clientId;
+				this.#registration = registration;
 			}
 			if (data.client_secret && data.client_secret.trim() !== "") {
 				this.#registeredClientSecret = data.client_secret;

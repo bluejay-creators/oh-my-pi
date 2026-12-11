@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- `/mcp reauth` registers a fresh OAuth client when a stored dynamically registered client no longer matches what OMP would register (redirect URI, scope, client name, or registration endpoint), and reuses it while it still matches; stored clients from before this change are re-registered when the server offers registration ([#17](https://github.com/bluejay-creators/oh-my-pi/pull/17) by [@bluejay-creators](https://github.com/bluejay-creators))
 - Forwarded tool and eval-prelude abort signals to their actual permission dialogs, so cancellation closes the original owner and revokes an unused consent instead of leaving a stale approval target ([#4](https://github.com/bluejay-creators/oh-my-pi/pull/4) by [@bluejay-creators](https://github.com/bluejay-creators)).
 - Reject ledger-supplied consent if native or tool-resolution handlers change the bound context before execution; recheck the original inputs, effective settings, environment, cwd and pinned helper configuration at the final synchronous invocation or settings/preference boundary ([#4](https://github.com/bluejay-creators/oh-my-pi/pull/4) by [@bluejay-creators](https://github.com/bluejay-creators)).
 - Fixed cached approvals offering a directory grant that would not cover every target in the call ([#17309](https://github.com/can1357/oh-my-pi/pull/17309) by [@iliaal](https://github.com/iliaal)).

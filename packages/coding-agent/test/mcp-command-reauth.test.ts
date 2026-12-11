@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, type Mock, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
+import type { Component } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import {
 	getConfigRootDir,
@@ -896,6 +897,200 @@ describe("/mcp auth commands", () => {
 			access: "fresh-access",
 			clientId: "dcr-client",
 			clientSecret: "dcr-secret",
+		});
+	});
+
+	describe("dynamic client registration cache", () => {
+		const REGISTRATION_ENDPOINT = "https://auth.example.com/register";
+
+		/**
+		 * Synthetic DCR authorization server. Each registration mints a new
+		 * client id; `redirect` is the loopback URI the next login binds, so a
+		 * test can drift the client's registered identity between reauths.
+		 */
+		function stubDcrServer() {
+			const state = {
+				redirect: "http://127.0.0.1:3000/callback",
+				registrations: [] as Record<string, unknown>[],
+				authorizeClientIds: [] as (string | null)[],
+				tokenRequests: [] as URLSearchParams[],
+			};
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				Object.assign(
+					async (input: string | URL | Request, init?: RequestInit | BunFetchRequestInit): Promise<Response> => {
+						const url = String(input);
+						if (url === "https://mcp.example.com/.well-known/oauth-authorization-server") {
+							return Response.json({
+								authorization_endpoint: "https://auth.example.com/authorize",
+								token_endpoint: "https://auth.example.com/token",
+								registration_endpoint: REGISTRATION_ENDPOINT,
+							});
+						}
+						if (url === REGISTRATION_ENDPOINT && init?.method === "POST") {
+							state.registrations.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+							const n = state.registrations.length;
+							return Response.json(
+								{ client_id: `dcr-client-${n}`, client_secret: `dcr-secret-${n}` },
+								{ status: 201 },
+							);
+						}
+						if (url === "https://auth.example.com/token" && init?.method === "POST") {
+							state.tokenRequests.push(new URLSearchParams(String(init.body ?? "")));
+							return Response.json({
+								access_token: "fresh-access",
+								refresh_token: "fresh-refresh",
+								expires_in: 3600,
+							});
+						}
+						return new Response("not found", { status: 404 });
+					},
+					{ preconnect: globalThis.fetch.preconnect },
+				),
+			);
+			vi.spyOn(mcpClient, "connectToServer").mockResolvedValue({} as never);
+			vi.spyOn(mcpClient, "disconnectServer").mockResolvedValue(undefined as never);
+			vi.spyOn(oauthFlow.MCPOAuthFlow.prototype, "login").mockImplementation(
+				async function (this: oauthFlow.MCPOAuthFlow) {
+					const url = (await this.generateAuthUrl("state", state.redirect)).url;
+					state.authorizeClientIds.push(new URL(url).searchParams.get("client_id"));
+					return await this.exchangeToken("authorization-code", "state", state.redirect);
+				},
+			);
+			return state;
+		}
+
+		test("reuses the stored registration while the client identity is unchanged", async () => {
+			const authStorage = freshAuthStorage();
+			await authStorage.credentials.reload();
+			const server = stubDcrServer();
+			const { controller, showError } = createController(authStorage);
+
+			await controller.handle("/mcp reauth envserver");
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-1"]);
+			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([
+				"dcr-secret-1",
+				"dcr-secret-1",
+			]);
+			const stored = authStorage.credentials.get(
+				oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL),
+			) as oauthFlow.MCPStoredOAuthCredential;
+			expect(stored).toMatchObject({ clientId: "dcr-client-1", clientSecret: "dcr-secret-1" });
+			expect(stored.registration?.endpoint).toBe(REGISTRATION_ENDPOINT);
+		});
+
+		test("registers a fresh client when the registered identity drifts", async () => {
+			const authStorage = freshAuthStorage();
+			await authStorage.credentials.reload();
+			const server = stubDcrServer();
+			const { controller, showError } = createController(authStorage);
+
+			await controller.handle("/mcp reauth envserver");
+			server.redirect = "http://127.0.0.1:4555/callback";
+			await controller.handle("/mcp reauth envserver");
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.registrations.map(body => body.redirect_uris)).toEqual([
+				["http://127.0.0.1:3000/callback"],
+				["http://127.0.0.1:4555/callback"],
+			]);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2", "dcr-client-2"]);
+			// The stale registration's secret never reaches the new client's exchange.
+			expect(server.tokenRequests[1]?.get("client_secret")).toBe("dcr-secret-2");
+			expect(authStorage.credentials.get(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL))).toMatchObject({
+				clientId: "dcr-client-2",
+				clientSecret: "dcr-secret-2",
+			});
+		});
+
+		test("does not pin a registered client echoed into the config file", async () => {
+			await Bun.write(
+				configPath,
+				`${JSON.stringify({
+					mcpServers: {
+						envserver: {
+							type: "http",
+							url: RAW_SERVER_URL,
+							auth: { type: "oauth", credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL) },
+						},
+					},
+				})}\n`,
+			);
+			const authStorage = freshAuthStorage();
+			await authStorage.credentials.reload();
+			const server = stubDcrServer();
+			const { controller, showError } = createController(authStorage);
+
+			await controller.handle("/mcp reauth envserver");
+			const echoed = (JSON.parse(await Bun.file(configPath).text()) as TestConfigFile).mcpServers?.envserver;
+			expect(echoed?.auth?.clientId).toBe("dcr-client-1");
+			server.redirect = "http://127.0.0.1:4555/callback";
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2"]);
+			const saved = (JSON.parse(await Bun.file(configPath).text()) as TestConfigFile).mcpServers?.envserver;
+			expect(saved?.auth?.clientId).toBe("dcr-client-2");
+			expect(JSON.stringify(saved)).not.toContain("dcr-secret");
+		});
+
+		test("registers a fresh client when the stored client name no longer matches", async () => {
+			const authStorage = freshAuthStorage();
+			await authStorage.credentials.reload();
+			const server = stubDcrServer();
+			const { controller, showError } = createController(authStorage);
+			await controller.handle("/mcp reauth envserver");
+			const credentialId = oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL);
+			const stored = authStorage.credentials.get(credentialId) as oauthFlow.MCPStoredOAuthCredential;
+			const identity = JSON.parse(stored.registration?.identity ?? "{}") as Record<string, unknown>;
+			await authStorage.credentials.set(credentialId, {
+				...stored,
+				registration: {
+					endpoint: REGISTRATION_ENDPOINT,
+					identity: JSON.stringify({ ...identity, client_name: "previous-client-name" }),
+				},
+			} as oauthFlow.MCPStoredOAuthCredential);
+
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.registrations).toHaveLength(2);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-2"]);
+		});
+
+		test("does not treat a legacy stored client without identity as fresh when DCR is offered", async () => {
+			const authStorage = freshAuthStorage();
+			await authStorage.credentials.reload();
+			await authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				access: "old-access",
+				refresh: "old-refresh",
+				expires: Date.now() + 3_600_000,
+				tokenUrl: "https://auth.example.com/token",
+				clientId: "legacy-client",
+				clientSecret: "legacy-secret",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+			const server = stubDcrServer();
+			const { controller, showError, present } = createController(authStorage);
+
+			await controller.handle("/mcp reauth envserver");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("dcr-secret-1");
+			const presented = present as unknown as Mock<(content: Component | readonly Component[]) => void>;
+			const shown = presented.mock.calls
+				.flatMap(([content]) => (Array.isArray(content) ? content : [content]))
+				.map(component => component.render(200).join("\n"))
+				.join("\n");
+			expect(shown).toContain("no recorded client identity");
+			expect(shown).not.toContain("legacy-secret");
 		});
 	});
 
