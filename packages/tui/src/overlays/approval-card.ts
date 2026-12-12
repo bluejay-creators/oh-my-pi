@@ -21,18 +21,28 @@ const ARGV_LABEL = "Parsed invocations";
  */
 const ARGV_DIVERGES = /[;&|<>`$\\'"*?[\]{}()~#!]/;
 /**
+ * Characters that are not space separators yet render blank: Hangul and Mongolian fillers, zero-width
+ * spaces and joiners, the braille blank. With the space separators (Zs) and tab, they make up
+ * {@link BLANK}: the one set the card treats as blank, marked when it runs and escaped when alone.
+ */
+const BLANK_LOOKING = "\\u115F\\u1160\\u180E\\u200B-\\u200D\\u2800\\u3164\\uFFA0";
+/** Everything that renders blank: space separators, tab, and {@link BLANK_LOOKING}. */
+const BLANK = `\\p{Zs}\\t${BLANK_LOOKING}`;
+/**
  * Characters that draw nothing, draw as blank, or redraw the row, so they could hide part of a
  * command: controls, format characters, line and paragraph separators, private-use, surrogate and
- * unassigned code points, default-ignorables (Hangul fillers among them) and variation selectors.
- * Shown as escapes; a tab is kept (whitespace runs are marked separately).
+ * unassigned code points, default-ignorables, variation selectors and every blank-looking
+ * non-space. Shown as escapes; a tab is kept (blank runs are marked first).
  */
-const INVISIBLE =
-	/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u115F\u1160\u3164\uFFA0]/gu;
+const INVISIBLE = new RegExp(
+	`[\\p{Cc}\\p{Cf}\\p{Cs}\\p{Co}\\p{Cn}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}\\p{Variation_Selector}${BLANK_LOOKING}]`,
+	"gu",
+);
 /**
  * A blank run in a command wide enough to push what follows past the edge of the card, or onto
- * rows of nothing but blanks: tabs, and runs of 4+ of any space separator (NBSP, em, ideographic, …).
+ * rows of nothing but blanks: tabs, and runs of 4+ of anything in {@link BLANK}.
  */
-const BLANK_RUN = /\t+|[\p{Zs}\t]{4,}/gu;
+const BLANK_RUN = new RegExp(`\\t+|[${BLANK}]{4,}`, "gu");
 
 /** One row of the laid-out card: `label` is set on the row that opens a field; `command` on the command region's rows. */
 export interface ApprovalDetailRow {
@@ -76,13 +86,13 @@ export function approvalPromptRows(prompt: string): ApprovalPromptRows {
 	let commandHidden = false;
 	const lines = raw.map((line, index) => {
 		const inCommand = commandAt !== -1 && index >= commandAt;
-		let visible = line.replace(INVISIBLE, char => {
+		// A run of blanks could push the rest of the command past the edge: show its length instead.
+		const marked = inCommand ? line.replace(BLANK_RUN, markBlankRun) : line;
+		const visible = marked.replace(INVISIBLE, char => {
 			if (char === "\t") return char;
 			if (inCommand) commandHidden = true;
 			return escapeInvisible(char);
 		});
-		// A run of blanks could push the rest of the command past the edge: show its length instead.
-		if (inCommand) visible = visible.replace(BLANK_RUN, markBlankRun);
 		return sanitizeDisplayLines(visible)[0] ?? "";
 	});
 	return { lines, commandIsPlain: commandAt === -1 || (commandAt === lines.length - 1 && !commandHidden) };

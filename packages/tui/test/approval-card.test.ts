@@ -209,6 +209,13 @@ describe("approval card against a command that hides its tail", () => {
 		["300 em spaces", "\u2003".repeat(300), "⟨300 blanks⟩"],
 		["300 ideographic spaces", "\u3000".repeat(300), "⟨300 blanks⟩"],
 		["spaces and tabs mixed", " \t".repeat(150), "⟨300 blanks⟩"],
+		["300 braille blanks", "\u2800".repeat(300), "⟨300 blanks⟩"],
+		["300 Hangul fillers", "\u3164".repeat(300), "⟨300 blanks⟩"],
+		[
+			"blank-looking characters mixed",
+			"\u115f\u1160\u180e\u200b\u200c\u200d\u2800\u3164\uffa0\u00a0".repeat(30),
+			"⟨300 blanks⟩",
+		],
 	])("a run of %s cannot push the rest of the command off the folded card", (_name, blanks, marker) => {
 		const prompt = [
 			"Allow tool: bash",
@@ -221,6 +228,17 @@ describe("approval card against a command that hides its tail", () => {
 		expect(rows).toContain(`Raw command: find . ${marker} -delete`);
 		// No row of nothing but blanks sits between the command and its tail.
 		expect(rows.some(row => /^[\p{Zs}\t]+$/u.test(row))).toBe(false);
+	});
+
+	it("treats every blank-looking character as blank: a run is marked, a lone one escaped", () => {
+		const blanks = ["\u115f", "\u1160", "\u180e", "\u200b", "\u200c", "\u200d", "\u2800", "\u3164", "\uffa0"];
+		for (const blank of blanks) {
+			const run = approvalPromptRows(`Allow tool: bash\nRaw command: find .${blank.repeat(4)}-delete`);
+			expect(run.lines[1]).toBe("Raw command: find . ⟨4 blanks⟩ -delete");
+			const lone = approvalPromptRows(`Allow tool: bash\nRaw command: find .${blank}-delete`);
+			expect(lone.lines[1]).toBe(`Raw command: find .\\u{${blank.codePointAt(0)!.toString(16)}}-delete`);
+			expect(lone.commandIsPlain).toBe(false);
+		}
 	});
 
 	it("a command too wide for the card is shown whole, wrapped, with its argv", () => {
