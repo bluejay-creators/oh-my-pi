@@ -151,13 +151,16 @@ export class ApprovalDialogComponent implements Component {
 		private readonly callbacks: ApprovalDialogCallbacks,
 		private readonly options: ApprovalDialogOptions = {},
 	) {
-		const compact = approvalPromptRows(prompt);
-		const full = options.fullPrompt === undefined ? undefined : approvalPromptRows(options.fullPrompt);
+		// Shown without asking, the command is folded to printable ASCII; the expand key shows it as typed.
+		const compact = approvalPromptRows(prompt, "folded");
+		const full = options.fullPrompt === undefined ? undefined : approvalPromptRows(options.fullPrompt, "full");
 		const title = compact.lines[0] ?? "";
 		this.#title = title;
 		this.#forced = !compact.commandIsPlain || (full !== undefined && !full.commandIsPlain);
-		// Forced, the full prompt is the only view: the expand key has nothing to swap.
-		this.#summary = promptDetails((this.#forced && full ? full : compact).lines);
+		// Forced, every detail shows, folded, from the start: the expand key has nothing to swap.
+		const forcedRows =
+			this.#forced && options.fullPrompt !== undefined ? approvalPromptRows(options.fullPrompt, "folded") : compact;
+		this.#summary = promptDetails(forcedRows.lines);
 		this.#full = full === undefined || this.#forced ? undefined : promptDetails(full.lines);
 		this.#choices = this.#buildChoices();
 		this.#choice = this.#choices.findIndex(choice => choice.answer === "once");
@@ -427,12 +430,13 @@ export class ApprovalDialogComponent implements Component {
 	#detailLines(width: number): string[] {
 		if (!this.#showsAll) {
 			const rows = this.#details;
-			// A command row clipped at the edge would hide its tail: show every detail, wrapped, instead.
 			if (!rows.some(row => row.command && visibleWidth(row.text) > width)) {
 				return rows.map(row => truncateToWidth(styleDetailRow(row), width, Ellipsis.Unicode));
 			}
 		}
-		const rows = layoutApprovalDetails(this.#full ?? this.#summary, true);
+		// Expanded or forced, or a command row clipped at the edge (it would hide its tail): every
+		// detail, wrapped. A clipped row wraps in its folded form, the argv with it.
+		const rows = this.#showsAll ? this.#details : layoutApprovalDetails(this.#summary, true);
 		return rows.flatMap(row => (row.text === "" ? [""] : wrapTextWithAnsi(styleDetailRow(row), width)));
 	}
 

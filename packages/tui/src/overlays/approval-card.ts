@@ -43,6 +43,11 @@ const INVISIBLE = new RegExp(
  * rows of nothing but blanks: tabs, and runs of 4+ of anything in {@link BLANK}.
  */
 const BLANK_RUN = new RegExp(`\\t+|[${BLANK}]{4,}`, "gu");
+/**
+ * The folded command view's one pass: a blank run (marked), else a run of one code point outside
+ * printable ASCII (escaped as `⟨U+XXXX⟩` or `⟨N × U+XXXX⟩`). Everything else is printable ASCII, as typed.
+ */
+const FOLDED_PASS = new RegExp(`(\\t+|[${BLANK}]{4,})|([^\\x20-\\x7e])\\2*`, "gu");
 
 /** One row of the laid-out card: `label` is set on the row that opens a field; `command` on the command region's rows. */
 export interface ApprovalDetailRow {
@@ -68,6 +73,13 @@ function markBlankRun(run: string): string {
 	return ` ⟨${chars.length} ${unit}${chars.length === 1 ? "" : "s"}⟩ `;
 }
 
+/** A run of one code point outside printable ASCII: `⟨U+00E9⟩`, `⟨300 × U+1D159⟩`. */
+function escapeRun(run: string): string {
+	const length = [...run].length;
+	const code = run.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
+	return length === 1 ? `⟨U+${code}⟩` : `⟨${length} × U+${code}⟩`;
+}
+
 function escapeInvisible(char: string): string {
 	if (char === "\r") return "\\r";
 	if (char === "\x1b") return "\\e";
@@ -78,21 +90,30 @@ function escapeInvisible(char: string): string {
 /**
  * Split a prompt into display rows. Control and invisible characters become visible escapes
  * (`\r`, `\e`, `\x07`, `\u{202e}`) instead of being dropped, so no row can redraw or hide itself.
+ *
+ * `view` decides how the command region reads. `folded`, the view shown without asking: printable
+ * ASCII as typed, every other code point escaped (`⟨U+00E9⟩`, runs as `⟨300 × U+1D159⟩`), blank
+ * runs marked. Non-ASCII in a shell command is rare, and a code point that renders blank or wide
+ * could otherwise push the command's tail out of sight. `full`, the view the expand key asks for:
+ * the original Unicode, with only invisible characters escaped and blank runs marked.
  */
-export function approvalPromptRows(prompt: string): ApprovalPromptRows {
+export function approvalPromptRows(prompt: string, view: "folded" | "full" = "full"): ApprovalPromptRows {
 	const raw = prompt.split(/\r?\n/);
 	while (raw.length > 1 && raw.at(-1)!.trim() === "") raw.pop();
 	const commandAt = raw.findIndex((line, index) => index > 0 && COMMAND_FIELD.test(line));
 	let commandHidden = false;
 	const lines = raw.map((line, index) => {
 		const inCommand = commandAt !== -1 && index >= commandAt;
+		if (inCommand && [...line.matchAll(INVISIBLE)].some(([char]) => char !== "\t")) commandHidden = true;
+		if (inCommand && view === "folded") {
+			const folded = line.replace(FOLDED_PASS, (run, blanks?: string) =>
+				blanks ? markBlankRun(run) : escapeRun(run),
+			);
+			return sanitizeDisplayLines(folded)[0] ?? "";
+		}
 		// A run of blanks could push the rest of the command past the edge: show its length instead.
 		const marked = inCommand ? line.replace(BLANK_RUN, markBlankRun) : line;
-		const visible = marked.replace(INVISIBLE, char => {
-			if (char === "\t") return char;
-			if (inCommand) commandHidden = true;
-			return escapeInvisible(char);
-		});
+		const visible = marked.replace(INVISIBLE, char => (char === "\t" ? char : escapeInvisible(char)));
 		return sanitizeDisplayLines(visible)[0] ?? "";
 	});
 	return { lines, commandIsPlain: commandAt === -1 || (commandAt === lines.length - 1 && !commandHidden) };

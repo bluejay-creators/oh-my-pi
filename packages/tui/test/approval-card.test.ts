@@ -187,7 +187,8 @@ describe("approval card against a command that spoofs fields", () => {
 		expect(commandIsPlain).toBe(false);
 		expect(lines.at(-1)).toBe("Raw command: rm -rf ~\\rls -la  \\e[8mhidden\\e[0m");
 		const rows = shown(prompt, false);
-		expect(rows).toContain("Raw command: rm -rf ~\\rls -la  \\e[8mhidden\\e[0m");
+		// The card shows the command folded: every code point outside printable ASCII as `⟨U+XXXX⟩`.
+		expect(rows).toContain("Raw command: rm -rf ~⟨U+000D⟩ls -la  ⟨U+001B⟩[8mhidden⟨U+001B⟩[0m");
 		expect(rows).toContain("  'rm' '-rf' '~'");
 		// Nothing to expand into: the footer offers no details key.
 		expect(rows.join("\n")).not.toMatch(/ details/);
@@ -239,6 +240,56 @@ describe("approval card against a command that hides its tail", () => {
 			expect(lone.lines[1]).toBe(`Raw command: find .\\u{${blank.codePointAt(0)!.toString(16)}}-delete`);
 			expect(lone.commandIsPlain).toBe(false);
 		}
+	});
+
+	it.each([
+		["U+1D159", "\u{1d159}"],
+		["U+16FE4", "\u{16fe4}"],
+	])("a run of %s shows as one escape, with the tail on the folded card", (code, char) => {
+		const prompt = [
+			"Allow tool: bash",
+			"Clean up",
+			"Parsed invocations:",
+			"  'find' '.' '-delete'",
+			`Raw command: find .${char.repeat(300)}-delete`,
+		].join("\n");
+		expect(shown(prompt, false)).toContain(`Raw command: find .⟨300 × ${code}⟩-delete`);
+	});
+
+	it("every non-ASCII code point, in a random sample of 200, shows escaped and cannot hide the tail", () => {
+		// A fixed-seed LCG, so a failure names the same code points on every run.
+		let seed = 0x5eed;
+		const next = () => {
+			seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+			return seed;
+		};
+		const sample: number[] = [];
+		while (sample.length < 200) {
+			const code = 0x80 + (next() % (0x110000 - 0x80));
+			if (code >= 0xd800 && code <= 0xdfff) continue;
+			sample.push(code);
+		}
+		for (const code of sample) {
+			const char = String.fromCodePoint(code);
+			const hex = code.toString(16).toUpperCase().padStart(4, "0");
+			const prompt = [
+				"Allow tool: bash",
+				"Clean up",
+				"Parsed invocations:",
+				"  'find' '.' '-delete'",
+				`Raw command: find .${char.repeat(300)}-delete`,
+			].join("\n");
+			const row = shown(prompt, false).find(text => text.startsWith("Raw command:"));
+			expect([`Raw command: find .⟨300 × U+${hex}⟩-delete`, "Raw command: find . ⟨300 blanks⟩ -delete"]).toContain(
+				row ?? `(no command row for U+${hex})`,
+			);
+		}
+	});
+
+	it("an accented filename shows escaped on the folded card and as typed when expanded", () => {
+		const prompt = "Allow tool: bash\nRead the menu\nRaw command: cat caf\u00e9.txt";
+		expect(shown(prompt, false)).toContain("Raw command: cat caf⟨U+00E9⟩.txt");
+		expect(shown(prompt, true)).toContain("Raw command: cat caf\u00e9.txt");
 	});
 
 	it("a command too wide for the card is shown whole, wrapped, with its argv", () => {
