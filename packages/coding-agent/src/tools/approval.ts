@@ -712,15 +712,28 @@ export function formatApprovalArguments(args: unknown, options?: { showEmpty?: b
 	return [`Arguments:\n${truncateForPrompt(formatted)}`];
 }
 
-/** The prompt's header rows: tool name, MCP origin, and the reason it asks. */
-function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
-	const lines = [`Allow tool: ${tool.name}`];
+/** A reason that only names the pattern rule that matched (`Prompt required by bash pattern: git push*`). */
+const RULE_REASON = /^Prompt required by \S+ pattern: (.+)$/s;
+
+/**
+ * The prompt's header rows. The title is one compact row: the tool, the rule that matched, and the
+ * call's own timeout. MCP origin and any other reason follow as fields.
+ */
+function approvalHeader(tool: ApprovalSubject, reason?: string, args?: unknown): string[] {
+	const rule = reason === undefined ? undefined : RULE_REASON.exec(reason)?.[1];
+	const timeout = isRecord(args) && typeof args.timeout === "number" && args.timeout > 0 ? args.timeout : undefined;
+	const title = [
+		`Allow tool: ${tool.name}`,
+		...(rule !== undefined ? [`rule ${rule}`] : []),
+		...(timeout !== undefined ? [`timeout ${timeout}s`] : []),
+	].join(" · ");
+	const lines = [title];
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
 	}
 
-	if (reason) {
+	if (reason && rule === undefined) {
 		lines.push(`Reason: ${reason}`);
 	}
 	return lines;
@@ -740,7 +753,7 @@ function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
 export function formatApprovalPrompt(tool: ApprovalSubject, args: unknown, reason?: string): string {
-	return [...approvalHeader(tool, reason), ...approvalDetails(tool, args)].join("\n");
+	return [...approvalHeader(tool, reason, args), ...approvalDetails(tool, args)].join("\n");
 }
 
 /**
@@ -855,7 +868,7 @@ export async function requestApproval(
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
 	const { reason, appendix = [], sessionSubject } = options;
-	const header = approvalHeader(tool, reason);
+	const header = approvalHeader(tool, reason, args);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;

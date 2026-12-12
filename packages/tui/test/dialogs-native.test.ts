@@ -475,7 +475,7 @@ describe("dialogs under a native surface", () => {
 		const callbacks = { onApprove: vi.fn(), onDeny: vi.fn() };
 		const onTimeoutReset = vi.fn();
 		const dialog = new ApprovalDialogComponent("Allow tool: bash\nCommand: ls …", callbacks, {
-			fullPrompt: "Allow tool: bash\nCommand: ls\n-la",
+			fullPrompt: "Allow tool: bash\nCommand: ls -la",
 			timeout: 1_000,
 			onTimeoutReset,
 		});
@@ -510,7 +510,7 @@ describe("dialogs under a native surface", () => {
 	});
 
 	it("approval: the expand key or Details swaps the one-row summary for every detail, wrapped, even mid-draft", () => {
-		const command = `Command: echo ok && ${"x".repeat(120)} && rm -rf ~\nsecond line`;
+		const command = `Command: echo ok && ${"x".repeat(120)} && rm -rf ~`;
 		const routed: string[] = [];
 		const dialog = new ApprovalDialogComponent(
 			"Allow tool: bash\nCommand: echo ok …",
@@ -526,7 +526,6 @@ describe("dialogs under a native surface", () => {
 		dialog.handleInput("\x0f");
 		expect(routed).toEqual([]);
 		expect(body()).toContain("rm-rf~");
-		expect(body()).toContain("secondline");
 		const row = find(dialog.describe(), node => node.p?.role === "omp.approval.details")?.node.c?.[0];
 		expect((row as NativeNode).p).not.toHaveProperty("truncate");
 		const expand = find(dialog.describe(), node => node.p?.role === "omp.btn" && node.key === "expand");
@@ -538,6 +537,15 @@ describe("dialogs under a native surface", () => {
 			onDeny: vi.fn(),
 		});
 		expect(find(plain.describe(), node => node.key === "expand")).toBeUndefined();
+		// A command with a newline shows every row from the start; there is no summary to swap back to.
+		const multiline = new ApprovalDialogComponent(
+			"Allow tool: bash\nCommand: echo ok …",
+			{ onApprove: vi.fn(), onDeny: vi.fn() },
+			{ fullPrompt: "Allow tool: bash\nCommand: echo ok\nrm -rf ~" },
+		);
+		expect(stripVTControlCharacters(multiline.render(60).join("\n")).replace(/[│\s]+/g, "")).toContain("rm-rf~");
+		expect(multiline.toggleDetails()).toBe(false);
+		expect(find(multiline.describe(), node => node.key === "expand")).toBeUndefined();
 	});
 
 	it("approval: docks in place of the composer with its details, not a card over the transcript", async () => {

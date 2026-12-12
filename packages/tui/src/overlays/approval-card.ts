@@ -1,0 +1,153 @@
+/**
+ * The approval prompt's details laid out as a card, independent of how a dialog draws it: which rows
+ * show, in what order, and which row opens a field (so the dialog can mute its label).
+ *
+ * The command is agent-controlled text, so labels are only read on the rows before it: from the
+ * first `Command:`/`Raw command:` row to the end of the prompt, every row is the command region,
+ * shown verbatim, never dropped, moved, or parsed for labels.
+ */
+import { sanitizeDisplayLines } from "../render/render-utils";
+
+/** A detail row that opens a field: a capitalized label ending in a colon (`Reason:`, `Raw command:`). */
+const FIELD_LABEL = /^([A-Z][A-Za-z0-9 ]{0,31}):(?=\s|$)/;
+/** The row that opens the command region: the command as typed. */
+const COMMAND_FIELD = /^(Raw command|Command):(?=\s|$)/;
+/** The quoted argv a policy parsed the command into: verbose, so it waits behind the expand key. */
+const ARGV_LABEL = "Parsed invocations";
+/**
+ * Anything that can make the argv read differently from the command as typed: chains, pipes,
+ * redirections, substitutions and expansions (`$(…)`, `$VAR`, `${…}`, `$'…'`), escapes, quoting,
+ * globs, grouping, comments, history.
+ */
+const ARGV_DIVERGES = /[;&|<>`$\\'"*?[\]{}()~#!]/;
+/**
+ * Characters that draw nothing, draw as blank, or redraw the row, so they could hide part of a
+ * command: controls, format characters, line and paragraph separators, private-use, surrogate and
+ * unassigned code points, default-ignorables (Hangul fillers among them) and variation selectors.
+ * Shown as escapes; a tab is kept (whitespace runs are marked separately).
+ */
+const INVISIBLE =
+	/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u115F\u1160\u3164\uFFA0]/gu;
+/** A whitespace run in a command wide enough to push what follows past the edge of the card. */
+const BLANK_RUN = /\t+|[ \t]{4,}/g;
+
+/** One row of the laid-out card: `label` is set on the row that opens a field; `command` on the command region's rows. */
+export interface ApprovalDetailRow {
+	readonly text: string;
+	readonly label?: string;
+	readonly command?: true;
+}
+
+/** A prompt's display rows, and whether its command can be summarized safely. */
+export interface ApprovalPromptRows {
+	readonly lines: string[];
+	/**
+	 * False when the command region spans more than one row (a newline in the command) or holds an
+	 * invisible or control character: the dialog then shows every row, expanded, with no summary.
+	 */
+	readonly commandIsPlain: boolean;
+}
+
+/** A whitespace run as a visible marker: `⟨300 spaces⟩`, `⟨1 tab⟩`. */
+function markBlankRun(run: string): string {
+	const spaces = run.replaceAll("\t", "").length;
+	const tabs = run.length - spaces;
+	const unit = tabs === 0 ? "space" : spaces === 0 ? "tab" : "blank";
+	return ` ⟨${run.length} ${unit}${run.length === 1 ? "" : "s"}⟩ `;
+}
+
+function escapeInvisible(char: string): string {
+	if (char === "\r") return "\\r";
+	if (char === "\x1b") return "\\e";
+	const code = char.codePointAt(0)!;
+	return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u{${code.toString(16)}}`;
+}
+
+/**
+ * Split a prompt into display rows. Control and invisible characters become visible escapes
+ * (`\r`, `\e`, `\x07`, `\u{202e}`) instead of being dropped, so no row can redraw or hide itself.
+ */
+export function approvalPromptRows(prompt: string): ApprovalPromptRows {
+	const raw = prompt.split(/\r?\n/);
+	while (raw.length > 1 && raw.at(-1)!.trim() === "") raw.pop();
+	const commandAt = raw.findIndex((line, index) => index > 0 && COMMAND_FIELD.test(line));
+	let commandHidden = false;
+	const lines = raw.map((line, index) => {
+		const inCommand = commandAt !== -1 && index >= commandAt;
+		let visible = line.replace(INVISIBLE, char => {
+			if (char === "\t") return char;
+			if (inCommand) commandHidden = true;
+			return escapeInvisible(char);
+		});
+		// A run of blanks could push the rest of the command past the edge: show its length instead.
+		if (inCommand) visible = visible.replace(BLANK_RUN, markBlankRun);
+		return sanitizeDisplayLines(visible)[0] ?? "";
+	});
+	return { lines, commandIsPlain: commandAt === -1 || (commandAt === lines.length - 1 && !commandHidden) };
+}
+
+interface DetailBlock {
+	readonly label?: string;
+	readonly rows: ApprovalDetailRow[];
+}
+
+/** Case, spacing, quotes and closing punctuation ignored, so `Run tests.` matches `run tests`. */
+function normalizeSentence(text: string): string {
+	return text
+		.toLowerCase()
+		.replace(/\s+/g, " ")
+		.replace(/^["'`]+|["'`.!…:;,\s]+$/g, "")
+		.trim();
+}
+
+/**
+ * Lay out a prompt's detail rows as a card. Rows before the first field are the summary (the
+ * agent's own description of the call). Among the rows before the command region:
+ * - an `Intent:` field that adds nothing to the summary (normalized equal, or contained in it) is dropped;
+ * - a `Parsed invocations:` block moves after the command; collapsed, it shows only when the
+ *   one-row command has syntax that can make its argv read differently, otherwise it waits
+ *   behind the expand key.
+ * A blank row sets off the command region, which is kept whole and in order.
+ */
+export function layoutApprovalDetails(details: readonly string[], expanded: boolean): ApprovalDetailRow[] {
+	const commandAt = details.findIndex(text => COMMAND_FIELD.test(text));
+	const head = commandAt === -1 ? details : details.slice(0, commandAt);
+	const command: ApprovalDetailRow[] =
+		commandAt === -1
+			? []
+			: details.slice(commandAt).map((text, index) => {
+					const label = index === 0 ? COMMAND_FIELD.exec(text)![1] : undefined;
+					return label === undefined ? { text, command: true } : { text, label, command: true };
+				});
+	const lead: ApprovalDetailRow[] = [];
+	const blocks: DetailBlock[] = [];
+	for (const text of head) {
+		const label = FIELD_LABEL.exec(text)?.[1];
+		if (label !== undefined) blocks.push({ label, rows: [{ text, label }] });
+		else (blocks.at(-1)?.rows ?? lead).push({ text });
+	}
+	const summary = normalizeSentence(lead.map(row => row.text).join(" "));
+	const addsNothing = (block: DetailBlock): boolean => {
+		if (block.label !== "Intent" || summary === "") return false;
+		const intent = normalizeSentence(
+			block.rows
+				.map(row => row.text)
+				.join(" ")
+				.slice("Intent:".length),
+		);
+		return intent !== "" && summary.includes(intent);
+	};
+	const argv = command.length > 0 ? blocks.find(block => block.label === ARGV_LABEL) : undefined;
+	const kept = blocks.filter(block => block !== argv && !addsNothing(block));
+	const rows = [...lead, ...kept.flatMap(block => block.rows)];
+	if (command.length > 0) {
+		if (rows.length > 0) rows.push({ text: "" });
+		rows.push(...command);
+	}
+	if (argv) {
+		const value = command[0]!.text.slice(command[0]!.label!.length + 1);
+		// Collapsed, the argv shows only when it says something the one-row command does not.
+		if (expanded || command.length > 1 || ARGV_DIVERGES.test(value)) rows.push(...argv.rows);
+	}
+	return rows;
+}

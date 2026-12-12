@@ -1244,7 +1244,7 @@ describe("InputController global tool-output expand (ctrl+o)", () => {
 		const { ctx, listeners, setFocused } = await setup();
 		const callbacks = { onApprove: vi.fn(), onDeny: vi.fn() };
 		const summarized = new ApprovalDialogComponent("Allow tool: bash\nCommand: rm -rf build …", callbacks, {
-			fullPrompt: "Allow tool: bash\nCommand: rm -rf build\nrm -rf dist",
+			fullPrompt: "Allow tool: bash\nCommand: rm -rf build && rm -rf dist",
 		});
 		setFocused(summarized);
 		expect(dispatchInput(listeners, CTRL_O)).toEqual({ consume: true });
