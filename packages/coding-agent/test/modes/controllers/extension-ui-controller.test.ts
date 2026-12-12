@@ -712,13 +712,14 @@ describe("ExtensionUiController tool approval", () => {
 		expect(onSubmit).toHaveBeenCalledWith("[Image #1]");
 	});
 
-	it("lets ctrl+o reveal a single-line detail the row clips, even when compact and full match", () => {
+	it("shows a command the row would clip whole, wrapped, even when compact and full match", () => {
 		const harness = makeHarness();
 		const command = `Allow tool: bash\nCommand: echo ok && ${"x".repeat(120)} && rm -rf ~`;
 		void harness.controller.showCollabAwareApproval({ full: command, compact: command });
 		const body = () =>
 			stripVTControlCharacters(harness.editorContainer.children[0]!.render(60).join("\n")).replace(/[│\s]+/g, "");
-		expect(body()).not.toContain("rm-rf~");
+		// A clipped command would hide its tail, so the card wraps it without waiting for ctrl+o.
+		expect(body()).toContain("rm-rf~");
 		harness.handleInput("\x0f");
 		expect(body()).toContain("rm-rf~");
 	});
