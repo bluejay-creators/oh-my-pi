@@ -28,8 +28,11 @@ const ARGV_DIVERGES = /[;&|<>`$\\'"*?[\]{}()~#!]/;
  */
 const INVISIBLE =
 	/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u115F\u1160\u3164\uFFA0]/gu;
-/** A whitespace run in a command wide enough to push what follows past the edge of the card. */
-const BLANK_RUN = /\t+|[ \t]{4,}/g;
+/**
+ * A blank run in a command wide enough to push what follows past the edge of the card, or onto
+ * rows of nothing but blanks: tabs, and runs of 4+ of any space separator (NBSP, em, ideographic, …).
+ */
+const BLANK_RUN = /\t+|[\p{Zs}\t]{4,}/gu;
 
 /** One row of the laid-out card: `label` is set on the row that opens a field; `command` on the command region's rows. */
 export interface ApprovalDetailRow {
@@ -50,10 +53,9 @@ export interface ApprovalPromptRows {
 
 /** A whitespace run as a visible marker: `⟨300 spaces⟩`, `⟨1 tab⟩`. */
 function markBlankRun(run: string): string {
-	const spaces = run.replaceAll("\t", "").length;
-	const tabs = run.length - spaces;
-	const unit = tabs === 0 ? "space" : spaces === 0 ? "tab" : "blank";
-	return ` ⟨${run.length} ${unit}${run.length === 1 ? "" : "s"}⟩ `;
+	const chars = [...run];
+	const unit = chars.every(char => char === " ") ? "space" : chars.every(char => char === "\t") ? "tab" : "blank";
+	return ` ⟨${chars.length} ${unit}${chars.length === 1 ? "" : "s"}⟩ `;
 }
 
 function escapeInvisible(char: string): string {

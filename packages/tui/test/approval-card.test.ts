@@ -205,6 +205,10 @@ describe("approval card against a command that hides its tail", () => {
 	it.each([
 		["300 spaces", " ".repeat(300), "⟨300 spaces⟩"],
 		["80 tabs", "\t".repeat(80), "⟨80 tabs⟩"],
+		["300 no-break spaces", "\u00a0".repeat(300), "⟨300 blanks⟩"],
+		["300 em spaces", "\u2003".repeat(300), "⟨300 blanks⟩"],
+		["300 ideographic spaces", "\u3000".repeat(300), "⟨300 blanks⟩"],
+		["spaces and tabs mixed", " \t".repeat(150), "⟨300 blanks⟩"],
 	])("a run of %s cannot push the rest of the command off the folded card", (_name, blanks, marker) => {
 		const prompt = [
 			"Allow tool: bash",
@@ -213,8 +217,10 @@ describe("approval card against a command that hides its tail", () => {
 			"  'find' '.' '-delete'",
 			`Raw command: find .${blanks}-delete`,
 		].join("\n");
-		const rows = shown(prompt, false).join("\n");
+		const rows = shown(prompt, false);
 		expect(rows).toContain(`Raw command: find . ${marker} -delete`);
+		// No row of nothing but blanks sits between the command and its tail.
+		expect(rows.some(row => /^[\p{Zs}\t]+$/u.test(row))).toBe(false);
 	});
 
 	it("a command too wide for the card is shown whole, wrapped, with its argv", () => {
