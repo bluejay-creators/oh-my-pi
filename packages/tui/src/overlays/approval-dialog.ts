@@ -16,7 +16,15 @@
  * scroll the details, and with a full prompt the expand key
  * (`app.tools.expand`) swaps it in, wrapped.
  */
-import { type Component, Ellipsis, ScrollView, type TUI, truncateToWidth, wrapTextWithAnsi } from "../index";
+import {
+	type Component,
+	Ellipsis,
+	ScrollView,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../index";
 import { formatKeyHints, formatTooltipKey } from "../app-keybindings";
 import { OverlayPanel, PanelDivider, PanelRows } from "../chrome/overlay-box";
 import { editorKey, editorKeys } from "../chrome/keybinding-hints";
@@ -35,8 +43,9 @@ import {
 import { col, item, node } from "../native/describe";
 import { leafKey, type NativeNode, type NativeUiEvent } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
-import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../render/render-utils";
+import { PREVIEW_LIMITS } from "../render/render-utils";
 import { theme } from "../theme/theme";
+import { type ApprovalDetailRow, approvalPromptRows, layoutApprovalDetails } from "./approval-card";
 import { CountdownTimer } from "../chrome/countdown-timer";
 
 /** Detail rows shown before the rest scrolls, so the composer beneath keeps its room. */
@@ -105,11 +114,19 @@ function promptDetails(lines: string[]): string[] {
 	return details;
 }
 
+/** A card row styled: the summary and values in the default foreground, field labels muted. */
+function styleDetailRow(row: ApprovalDetailRow): string {
+	if (row.label === undefined) return row.text;
+	return theme.fg("muted", `${row.label}:`) + row.text.slice(row.label.length + 1);
+}
+
 export class ApprovalDialogComponent implements Component {
 	readonly #title: string;
 	readonly #summary: readonly string[];
 	readonly #full: readonly string[] | undefined;
 	#expanded = false;
+	/** A command with a newline, control or invisible character: every row shows, wrapped, with no summary. */
+	readonly #forced: boolean;
 	readonly #panel: OverlayPanel;
 	readonly #body = new PanelRows();
 	readonly #choiceRows = new PanelRows();
@@ -134,12 +151,17 @@ export class ApprovalDialogComponent implements Component {
 		private readonly callbacks: ApprovalDialogCallbacks,
 		private readonly options: ApprovalDialogOptions = {},
 	) {
-		const lines = sanitizeDisplayLines(prompt);
-		const title = lines[0] ?? "";
+		// Shown without asking, the command is folded to printable ASCII; the expand key shows it as typed.
+		const compact = approvalPromptRows(prompt, "folded");
+		const full = options.fullPrompt === undefined ? undefined : approvalPromptRows(options.fullPrompt, "full");
+		const title = compact.lines[0] ?? "";
 		this.#title = title;
-		this.#summary = promptDetails(lines);
-		this.#full =
-			options.fullPrompt === undefined ? undefined : promptDetails(sanitizeDisplayLines(options.fullPrompt));
+		this.#forced = !compact.commandIsPlain || (full !== undefined && !full.commandIsPlain);
+		// Forced, every detail shows, folded, from the start: the expand key has nothing to swap.
+		const forcedRows =
+			this.#forced && options.fullPrompt !== undefined ? approvalPromptRows(options.fullPrompt, "folded") : compact;
+		this.#summary = promptDetails(forcedRows.lines);
+		this.#full = full === undefined || this.#forced ? undefined : promptDetails(full.lines);
 		this.#choices = this.#buildChoices();
 		this.#choice = this.#choices.findIndex(choice => choice.answer === "once");
 		this.#panel = new OverlayPanel(title, "omp.overlay.approval");
@@ -278,9 +300,15 @@ export class ApprovalDialogComponent implements Component {
 		this.options.tui?.requestRender();
 	}
 
-	/** The rows on show: the summary, or every detail once expanded. */
-	get #details(): readonly string[] {
-		return this.#expanded && this.#full ? this.#full : this.#summary;
+	/** The rows on show, laid out as a card: the summary, or every detail once expanded. */
+	get #details(): readonly ApprovalDetailRow[] {
+		const full = this.#expanded && this.#full !== undefined;
+		return layoutApprovalDetails(full ? this.#full! : this.#summary, this.#showsAll);
+	}
+
+	/** Every detail on show, wrapped rather than clipped: expanded, or forced by the command. */
+	get #showsAll(): boolean {
+		return this.#forced || (this.#expanded && this.#full !== undefined);
 	}
 
 	render(width: number): readonly string[] {
@@ -307,15 +335,17 @@ export class ApprovalDialogComponent implements Component {
 		const drafting = this.options.draft?.hasDraft() ?? false;
 		// While a draft holds Enter the highlight sits on Deny (sending the draft denies), else on the arrows' choice.
 		const shown = drafting ? this.#choices.length - 1 : this.#choice;
-		this.#choiceRows.setLines(
-			this.#choices.map((choice, index) => {
+		// A blank row parts the details from the choices.
+		this.#choiceRows.setLines([
+			...(lines.length > 0 ? [""] : []),
+			...this.#choices.map((choice, index) => {
 				const label = drafting && choice.answer === "deny" ? DENY_AND_SEND_LABEL : choice.label;
 				if (index !== shown) return truncateToWidth(`  ${label}`, innerWidth, Ellipsis.Unicode);
 				const color = choice.answer === "deny" ? "error" : "accent";
 				const row = truncateToWidth(`${theme.nav.cursor} ${label}`, innerWidth, Ellipsis.Unicode);
 				return theme.bold(theme.fg(color, row));
 			}),
-		);
+		]);
 		this.#footer.setLines([theme.fg("dim", this.#footerHint(overflows, drafting))]);
 		return this.#panel.render(width);
 	}
@@ -356,8 +386,9 @@ export class ApprovalDialogComponent implements Component {
 		];
 		if (this.#details.length > 0) {
 			// One clipped row per detail like the text view; expanded details wrap.
-			const rows = this.#details.map((line, index) =>
-				node("text", this.#expanded ? { text: line } : { text: line, truncate: "end" }, undefined, String(index)),
+			// A command row wraps rather than clip: its tail is part of what the call does.
+			const rows = this.#details.map(({ text, command }, index) =>
+				node("text", this.#showsAll || command ? { text } : { text, truncate: "end" }, undefined, String(index)),
 			);
 			children.push(node("col", { role: "omp.approval.details" }, rows, "details"));
 		}
@@ -397,10 +428,16 @@ export class ApprovalDialogComponent implements Component {
 
 	/** Detail rows at `width`: one clipped row per detail, or wrapped rows once expanded. */
 	#detailLines(width: number): string[] {
-		if (!this.#expanded) {
-			return this.#details.map(line => truncateToWidth(theme.fg("accent", line), width, Ellipsis.Unicode));
+		if (!this.#showsAll) {
+			const rows = this.#details;
+			if (!rows.some(row => row.command && visibleWidth(row.text) > width)) {
+				return rows.map(row => truncateToWidth(styleDetailRow(row), width, Ellipsis.Unicode));
+			}
 		}
-		return this.#details.flatMap(line => (line === "" ? [""] : wrapTextWithAnsi(theme.fg("accent", line), width)));
+		// Expanded or forced, or a command row clipped at the edge (it would hide its tail): every
+		// detail, wrapped. A clipped row wraps in its folded form, the argv with it.
+		const rows = this.#showsAll ? this.#details : layoutApprovalDetails(this.#summary, true);
+		return rows.flatMap(row => (row.text === "" ? [""] : wrapTextWithAnsi(styleDetailRow(row), width)));
 	}
 
 	#footerHint(overflows: boolean, drafting: boolean): string {

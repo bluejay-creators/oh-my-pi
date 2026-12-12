@@ -241,6 +241,19 @@ describe("MCP fallback and prompt formatting", () => {
 		]);
 	});
 
+	it("folds the matched rule and the call's timeout into a one-line title", () => {
+		const bash = tool("bash", "exec", () => ["Command: git push"]);
+		expect(
+			formatApprovalPrompt(bash, { command: "git push", timeout: 60 }, "Prompt required by bash pattern: git push*"),
+		).toBe("Allow tool: bash · rule git push* · timeout 60s\nCommand: git push");
+		// Any other reason stays a field; no timeout argument, no timeout in the title.
+		expect(formatApprovalPrompt(bash, { command: "git push" }, "Restricted folder: ~/secret").split("\n")).toEqual([
+			"Allow tool: bash",
+			"Reason: Restricted folder: ~/secret",
+			"Command: git push",
+		]);
+	});
+
 	it("the dialog's compact prompt summarizes the details to one row, keeping origin, reason, and appendix", async () => {
 		const prompts: { full: string; compact: string }[] = [];
 		const ui = {
