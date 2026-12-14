@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The tool approval card no longer hides text: invisible, format and blank-looking code points show as `⟨U+XXXX⟩` (runs as `⟨N × U+XXXX⟩`) and interior runs of 4+ spaces as `⟨N spaces⟩`, so a command cannot push or disguise its tail out of view ([#21](https://github.com/bluejay-creators/oh-my-pi/pull/21) by [@bluejay-creators](https://github.com/bluejay-creators))
 - Bash `allow` rules now vouch for a command whose arguments hold plain double-quoted parameters (`gh api "repos/$OWNER/$REPO"`, `rm -f "$TMPDIR/x"`). The command word stays literal; shells, interpreters, launchers, state-changing builtins and `git push` are excluded; `IFS`, unquoted, positional and special parameters and `${NAME...}` operators stay control; and any matching `deny` or `prompt` rule outranks the `allow` ([#19](https://github.com/bluejay-creators/oh-my-pi/pull/19) by [@bluejay-creators](https://github.com/bluejay-creators))
 - `/mcp reauth` registers a fresh OAuth client when a stored dynamically registered client no longer matches what OMP would register (redirect URI, scope, client name, or registration endpoint), and reuses it while it still matches; stored clients from before this change are re-registered when the server offers registration ([#17](https://github.com/bluejay-creators/oh-my-pi/pull/17) by [@bluejay-creators](https://github.com/bluejay-creators))
 
