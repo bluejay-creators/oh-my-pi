@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tools.approvalTimeout` denies a tool approval nobody answers in time; the denial is typed (`expired: true` on `tool_approval_resolved` and in the journal) and never grants
+
 ### Fixed
 
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
