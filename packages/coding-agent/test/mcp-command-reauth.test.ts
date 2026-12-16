@@ -592,5 +592,54 @@ describe("/mcp auth commands", () => {
 			expect(shown).toContain("no recorded client identity");
 			expect(shown).not.toContain("legacy-secret");
 		});
+
+		/** A pre-registration-record DCR row, as reauth stored it before identities were kept. */
+		async function storeLegacyClient(): Promise<void> {
+			await authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				...freshTokens("old-access"),
+				tokenUrl: TOKEN_URL,
+				clientId: "legacy-client",
+				clientSecret: "legacy-secret",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+		}
+
+		test("re-registers a legacy client whose id reauth echoed into the config file", async () => {
+			acceptConnect();
+			await writeEnvServer({
+				auth: {
+					type: "oauth",
+					credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL),
+					clientId: "legacy-client",
+				},
+				oauth: { clientId: "legacy-client" },
+			});
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA);
+
+			await reauth();
+			await reauth();
+
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-1"]);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)?.registration?.endpoint).toBe(REGISTER_URL);
+			const saved = await savedServer();
+			expect(saved.auth?.clientId).toBe("dcr-client-1");
+			expect(saved.oauth?.clientId).toBe("dcr-client-1");
+		});
+
+		test("keeps a configured client that the file pairs with its own secret", async () => {
+			acceptConnect();
+			await writeEnvServer({ oauth: { clientId: "legacy-client", clientSecret: "user-secret" } });
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA);
+
+			await reauth();
+
+			expect(server.registrations).toHaveLength(0);
+			expect(server.authorizeClientIds).toEqual(["legacy-client"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("user-secret");
+		});
 	});
 });

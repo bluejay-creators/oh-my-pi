@@ -822,14 +822,21 @@ export async function reauthorizeMcpServer(
 					registration: existingCredential.registration,
 				}
 			: undefined;
-	const notCachedClient = (clientId: string | undefined): string | undefined =>
-		clientId && clientId === cachedClient?.clientId ? undefined : clientId;
-	const configuredClientId = notCachedClient(runtimeBaseConfig.oauth?.clientId?.trim() || undefined);
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
-	const persistedClientId = notCachedClient(runtimeAuth?.clientId?.trim() || undefined);
 	// A legacy row (client id, no recorded registration) cannot prove its
 	// client still matches; when the server offers registration, register anew.
 	const legacyStoredClientId = storedClientId && !cachedClient && oauth.registrationUrl ? storedClientId : undefined;
+	// Reauth echoed a legacy row's client id into the file too, so the same id
+	// there is that echo, unless the file pairs it with a client secret, which
+	// a registered client never writes back: then it is the user's own client.
+	const legacyEchoClientId =
+		legacyStoredClientId && configuredClientSecret === undefined && runtimeAuth?.clientSecret === undefined
+			? legacyStoredClientId
+			: undefined;
+	const notCachedClient = (clientId: string | undefined): string | undefined =>
+		clientId && (clientId === cachedClient?.clientId || clientId === legacyEchoClientId) ? undefined : clientId;
+	const configuredClientId = notCachedClient(runtimeBaseConfig.oauth?.clientId?.trim() || undefined);
+	const persistedClientId = notCachedClient(runtimeAuth?.clientId?.trim() || undefined);
 	const reusableStoredClientId = cachedClient || legacyStoredClientId ? undefined : storedClientId;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
