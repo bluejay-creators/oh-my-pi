@@ -1177,6 +1177,43 @@ describe("bash approval parser false positives", () => {
 
 /* oxlint-enable no-template-curly-in-string */
 
+// A quoted word that also holds an expansion reaches the analyzer's segments raw (`"-rf${X}"`), so rules
+// anchored on a literal word start missed it in every mode, yolo included; the deployed matcher caught it.
+/* oxlint-disable no-template-curly-in-string -- shell parameter expansions, not JS templates */
+describe("literal restriction rules against quoted expansions", () => {
+	const policyOf = (decision: ReturnType<typeof bashApproval>) =>
+		typeof decision === "object" ? decision.policy : undefined;
+	const rules = patterns(
+		["rm -*r* /home/example/*", "prompt"],
+		["ghx run * -- api * -X*", "prompt"],
+		["curl * -o /etc/*", "deny"],
+		["ghx run * -- api *", "allow"],
+	);
+
+	it("prompts or denies when a quoted word holding an expansion matches the literal rule", () => {
+		for (const [command, decision] of [
+			['rm -rf "/home/example/x${NOPE}"', prompted("rm -*r* /home/example/*")],
+			['rm "-rf${NOPE}" /home/example/x', prompted("rm -*r* /home/example/*")],
+			['rm -rf "/home/example/x`true`"', prompted("rm -*r* /home/example/*")],
+			[
+				'ghx run personal -- api repos/o/r/git/refs/heads/main "-XDELETE${NOPE}"',
+				prompted("ghx run * -- api * -X*"),
+			],
+			['curl -s https://example.invalid -o "/etc/x$Y"', denied("curl * -o /etc/*")],
+		] as const) {
+			expect({ command, decision: bashApproval(command, rules) }).toEqual({ command, decision });
+			expect(resolveApproval(createBashTool(rules), { command }, "yolo").policy).toBe(decision.policy);
+		}
+	});
+
+	it("still reads quoted text that names a restricted command as data", () => {
+		for (const command of ['echo "rm -rf /home/example/x${NOPE}"', 'ghx run personal -- api "repos/$O/r"']) {
+			expect(policyOf(bashApproval(command, rules))).not.toBe("prompt");
+		}
+	});
+});
+/* oxlint-enable no-template-curly-in-string */
+
 describe("resolveApprovalFromContext", () => {
 	it("fails closed to always-ask with no grant when context is missing", () => {
 		for (const context of [undefined, null, {}]) {
