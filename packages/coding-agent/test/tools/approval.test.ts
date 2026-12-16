@@ -1020,10 +1020,42 @@ describe("bash approval parser false positives", () => {
 				'gh api "repos/$OWNER/$REPO/pulls"',
 				'gh api "repos/${OWNER}/${REPO}/pulls?state=open"',
 				'curl -s "https://api.github.com/repos/$REPO/issues"',
-				'curl -s "$URL"',
-				'git log --oneline "$BASE..HEAD"',
+				'git log --oneline "main..$BRANCH"',
 			]) {
 				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("never lets a parameter supply an option, a subcommand or a repository the rule did not name", () => {
+			// Rules shaped like the live set: a broad allow per command, the mutating form prompting.
+			const rules = {
+				"bash.patterns": [
+					{ match: "git -C * fetch *", approval: "allow" },
+					{ match: "git *", approval: "allow" },
+					{ match: "gh api *", approval: "allow" },
+					{ match: "curl -s *", approval: "allow" },
+					{ match: "tar *", approval: "allow" },
+				],
+			};
+			for (const command of [
+				// The value starts the word, so it can be any option (`-XDELETE`, `--output=FILE`).
+				'gh api "$X" repos/o/r',
+				'curl -s "$URL"',
+				'git log --oneline "$BASE..HEAD"',
+				// A dash before the parameter: a visible option whose value the line does not state.
+				'git -C /tmp/r fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'git fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'tar -cf x.tar "--checkpoint-action=exec=sh $HOME" .',
+				// The subcommand or the repository comes from a parameter.
+				'git "$SUB" origin main',
+				'git "pu${X}" origin main',
+				'git -C "$D" fetch "$R"',
+				'git -C "/tmp/$D" status',
+			]) {
+				expect({ command, policy: policyOf(bashApproval(command, rules)) }).not.toEqual({
+					command,
+					policy: "allow",
+				});
 			}
 		});
 
@@ -1126,7 +1158,8 @@ describe("bash approval parser false positives", () => {
 				],
 			};
 			expect(bashApproval("rm -rf $HOME/x", rules)).toMatchObject({ policy: "deny" });
-			expect(bashApproval('rm -f "$TMPDIR/x"', rules)).toEqual(ALLOW);
+			expect(bashApproval('rm -f "/tmp/$NAME"', rules)).toEqual(ALLOW);
+			expect(policyOf(bashApproval('rm -f "$TMPDIR/x"', rules))).not.toBe("allow");
 			expect(bashApproval("sudo rm $X", { "bash.patterns": [{ match: "sudo *", approval: "allow" }] })).toEqual(
 				CRITICAL,
 			);

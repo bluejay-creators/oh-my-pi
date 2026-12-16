@@ -450,6 +450,8 @@ function hasGitReinterpretableArg(
 			break;
 		}
 		if (GIT_GLOBAL_VALUE_OPTS.has(arg)) {
+			// The value picks the repository, and so its config, before any subcommand runs.
+			if (globIndices?.has(i + 1)) return true;
 			i++;
 			continue;
 		}
@@ -617,13 +619,17 @@ const PLAIN_WORD_RE = /^[A-Za-z0-9_@%+=:,./-]+$/u;
 const QUOTED_PARAMETER_WORD_RE =
 	/^(?:[A-Za-z0-9_@%+=:,./-]|"(?:[^"\\`$]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])|\$\{[A-Za-z_][A-Za-z0-9_]*\})*")+$/u;
 const PARAMETER_NAME_RE = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/gu;
+const PARAMETER_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/gu;
 
 /**
  * Returns `true` when a single simple command is literal except for plain double-quoted parameters in
  * its arguments, so an `allow` rule may vouch for it. The command word stays literal; it is not a shell,
  * interpreter, launcher or state-changing builtin; it is not a `git push`; there are no leading
- * assignments; and `IFS` is never tolerated. The caller must still let every `deny`/`prompt` rule
- * that matches outrank the `allow`.
+ * assignments; and `IFS` is never tolerated. The words are judged as the program sees them, quotes
+ * removed and each parameter an unknown value: a parameter word that starts with a dash or with the
+ * parameter could be any option, and one that reaches a reinterpreting option or a subcommand position
+ * (`git "pu${X}"`) is refused like an unquoted glob there. The caller must still let every `deny`/`prompt`
+ * rule that matches outrank the `allow`.
  */
 export function isQuotedParameterAllowEligible(simple: ApprovalSimpleCommand): boolean {
 	if (simple.expansionFree || simple.assignNames.length > 0 || simple.argv.length < 2) return false;
@@ -639,17 +645,31 @@ export function isQuotedParameterAllowEligible(simple: ApprovalSimpleCommand): b
 	) {
 		return false;
 	}
-	if (commandName === "git" && args.includes("push")) return false;
-	let hasParameter = false;
-	for (const word of args) {
-		if (PLAIN_WORD_RE.test(word)) continue;
-		if (!QUOTED_PARAMETER_WORD_RE.test(word)) return false;
-		for (const [, name] of word.matchAll(PARAMETER_NAME_RE)) {
-			if (name === "IFS") return false;
-			hasParameter = true;
+	// The analyzer leaves a word that holds an expansion raw, quotes included; decode it, with each
+	// parameter as `*`, and mark it like an unquoted glob: a word whose value the line does not state.
+	const decoded: string[] = [executable];
+	const unknownWordIndices = [...simple.globWordIndices];
+	for (const [index, word] of args.entries()) {
+		if (PLAIN_WORD_RE.test(word)) {
+			decoded.push(word);
+			continue;
 		}
+		if (!QUOTED_PARAMETER_WORD_RE.test(word)) return false;
+		const text = word.replaceAll('"', "");
+		let carriesParameter = false;
+		for (const [, name] of text.matchAll(PARAMETER_NAME_RE)) {
+			if (name === "IFS") return false;
+			carriesParameter = true;
+		}
+		if (carriesParameter) {
+			if (text.startsWith("-") || text.startsWith("$")) return false;
+			unknownWordIndices.push(index + 1);
+		}
+		decoded.push(text.replace(PARAMETER_RE, "*"));
 	}
-	return hasParameter && !hasReinterpretableExecutionArg(simple.argv, simple.globWordIndices);
+	if (unknownWordIndices.length === simple.globWordIndices.length) return false;
+	if (commandName === "git" && decoded.includes("push")) return false;
+	return !hasReinterpretableExecutionArg(decoded, unknownWordIndices);
 }
 
 /** Returns `true` when an `&&` clause is a strictly literal, non-stateful simple command eligible for per-clause `allow`. */
