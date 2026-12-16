@@ -61,7 +61,7 @@ import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
-import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
+import { createToolCommandHandler, isLiteralToolCommandLine, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import {
@@ -112,7 +112,6 @@ import {
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
-	lexShellCommand,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -773,41 +772,6 @@ function invokedToolCommand(command: string, names: ReadonlySet<string>): string
 	return undefined;
 }
 
-/** Operators that may join the commands of a line made only of tool commands. */
-const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
-	"": true,
-	";": true,
-	"&&": true,
-	"||": true,
-	"|": true,
-	"|&": true,
-};
-
-/**
- * Whether every simple command of `command` invokes one of `names`, joined only by `;`, `&&`, `||`,
- * `|` and newlines, with no redirection, expansion or substitution, grouping, comment, backgrounding
- * or assignment prefix. Anything this scan cannot vouch for is not such a line.
- */
-function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean {
-	if (names.size === 0) return false;
-	let commandStart = true;
-	let commands = 0;
-	for (const token of lexShellCommand(command)) {
-		if (token.kind === "separator") {
-			if (!Object.hasOwn(TOOL_COMMAND_LINE_OPERATORS, token.raw.replace(/[ \t\n]/gu, ""))) return false;
-			if (/[\n;&|]/u.test(token.raw)) commandStart = true;
-			continue;
-		}
-		if (/[<>`$\r]/u.test(token.raw) || token.raw.startsWith("#")) return false;
-		if (commandStart) {
-			if (!names.has(token.value)) return false;
-			commands++;
-			commandStart = false;
-		}
-	}
-	return commands > 0;
-}
-
 /**
  * The signal a run's tool commands get: it aborts with the run's `signal` or once `end` runs as the run
  * settles, so an approval a timed-out run left open closes and a late answer runs nothing (#22214).
@@ -914,15 +878,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
 	/**
-	 * Whether this line is pure tool-command traffic: every simple command is a mounted tool
-	 * command (or a special command), joined only by `;`, `&&`, `||`, `|` and newlines, with no
-	 * redirection, expansion, substitution or assignment — see {@link isToolCommandLine}. Such a
-	 * line runs no program: it dispatches the same session tools a top-level call would, which is
-	 * why a same-name extension replacement hands it back to this tool (#18339). Every other line
-	 * stays the override's.
+	 * Whether this line is pure tool-command traffic: one mounted tool command (or special command)
+	 * whose arguments are literal and fit its schema — see {@link isLiteralToolCommandLine}. Such a
+	 * line runs no program: it dispatches the same session tool a top-level call would, which is why
+	 * a same-name extension replacement hands it back to this tool (#18339). Every other line stays
+	 * the override's.
 	 */
 	servesToolCommandLine(command: string): boolean {
-		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
+		return isLiteralToolCommandLine(this.session, command);
 	}
 
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
@@ -944,10 +907,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (interception) {
 			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
 		}
-		// A line made only of tool commands runs no program: its text is tool arguments, so
-		// `bash.patterns` and critical patterns would only match data. Each tool command passes
-		// its own approval when it runs; the line itself only reads.
-		if (isToolCommandLine(command, toolCommands)) return "read";
+		// One tool command with literal arguments runs no program: its text is tool arguments, so
+		// `bash.patterns` and critical patterns would only match data. The tool passes its own
+		// approval when it runs; the line itself only reads. Anything more keeps the shell's gate.
+		if (isLiteralToolCommandLine(this.session, command)) return "read";
 		const { session: policy, authority } = this.#patternPolicies();
 		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
 		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
