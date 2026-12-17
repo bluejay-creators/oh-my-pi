@@ -496,6 +496,8 @@ export interface McpOAuthFlowRunOptions extends McpOAuthFlowPresentation {
 	clientSecret: string;
 	/** Stored dynamically registered client, reused only while its identity matches. */
 	cachedClient?: MCPOAuthCachedClient;
+	/** Client the flow keeps when registration yields none (see {@link MCPOAuthConfig.fallbackClient}). */
+	fallbackClient?: { clientId: string; clientSecret?: string };
 	scopes: string;
 	serverUrl?: string;
 	registrationUrl?: string;
@@ -586,6 +588,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 				clientId: resolvedClientId,
 				clientSecret: resolvedClientSecret,
 				cachedClient: opts.cachedClient,
+				fallbackClient: opts.fallbackClient,
 				scopes: opts.scopes || undefined,
 				prompt: opts.prompt,
 				redirectUri: opts.redirectUri,
@@ -862,8 +865,19 @@ export async function reauthorizeMcpServer(
 	const hasConfiguredOnlySecret = configuredClientId === undefined && configuredClientSecret !== undefined;
 
 	if (!opts.silent) opts.onReauthorizing?.();
-	if (legacyStoredClientId && !flowClientId) {
-		opts.onProgress?.("Stored OAuth client has no recorded client identity; registering a fresh client.");
+	// Set aside only for want of a recorded registration: if registering
+	// yields no client, keep the one that worked before.
+	const fallbackClient =
+		legacyStoredClientId && !flowClientId
+			? { clientId: legacyStoredClientId, clientSecret: existingCredential?.clientSecret }
+			: undefined;
+	if (fallbackClient) {
+		const configured = runtimeBaseConfig.oauth?.clientId?.trim() === fallbackClient.clientId;
+		opts.onProgress?.(
+			configured
+				? `Configured oauth.clientId ${fallbackClient.clientId} has no recorded client identity; registering a fresh client, and keeping it if registration fails.`
+				: "Stored OAuth client has no recorded client identity; registering a fresh client, and keeping it if registration fails.",
+		);
 	}
 
 	const currentAuthResource = currentAuth?.resource ? expandEnvVarsDeep(currentAuth.resource) : undefined;
@@ -891,6 +905,7 @@ export async function reauthorizeMcpServer(
 		clientId: flowClientId,
 		clientSecret: flowClientSecret,
 		cachedClient: flowClientId ? undefined : cachedClient,
+		fallbackClient,
 		scopes,
 		callbackPort: found.config.oauth?.callbackPort,
 		callbackPath: found.config.oauth?.callbackPath,

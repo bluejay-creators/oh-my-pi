@@ -461,8 +461,10 @@ describe("/mcp auth commands", () => {
 		/**
 		 * DCR authorization server: each registration mints a new client; `redirect`
 		 * is the loopback URI the next login binds, so a test can drift the identity.
+		 * With `rejectRegistration`, it turns away every registration as unapproved
+		 * (Figma's catalog-only DCR).
 		 */
-		function dcrServer(metadataUrl = AUTH_SERVER_METADATA) {
+		function dcrServer(metadataUrl = AUTH_SERVER_METADATA, rejectRegistration = false) {
 			const server = {
 				redirect: "http://127.0.0.1:3000/callback",
 				registrations: [] as Record<string, unknown>[],
@@ -474,6 +476,9 @@ describe("/mcp auth commands", () => {
 				[REGISTER_URL]: init => {
 					server.registrations.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
 					const n = server.registrations.length;
+					if (rejectRegistration) {
+						return Response.json({ error: "unapproved_client" }, { status: 403 });
+					}
 					return Response.json(
 						{ client_id: `dcr-client-${n}`, client_secret: `dcr-secret-${n}` },
 						{ status: 201 },
@@ -627,6 +632,42 @@ describe("/mcp auth commands", () => {
 			const saved = await savedServer();
 			expect(saved.auth?.clientId).toBe("dcr-client-1");
 			expect(saved.oauth?.clientId).toBe("dcr-client-1");
+		});
+
+		test("keeps a hand-configured public client on every reauth when registration is turned away", async () => {
+			acceptConnect();
+			await writeEnvServer({ oauth: { clientId: "my-public-client" } });
+			const server = dcrServer(MCP_SERVER_METADATA, true);
+
+			for (let round = 0; round < 3; round++) {
+				const { controller, ctx, showError } = createController();
+				await controller.handle("/mcp reauth envserver");
+				expect(showError).not.toHaveBeenCalled();
+				if (round > 0)
+					expect(renderTranscript(ctx).join("\n")).toContain(
+						"Configured oauth.clientId my-public-client has no recorded client identity",
+					);
+			}
+
+			expect(server.authorizeClientIds).toEqual(["my-public-client", "my-public-client", "my-public-client"]);
+			// The first reauth uses the configured id outright; later ones try to register, then keep it.
+			expect(server.registrations).toHaveLength(2);
+			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([null, null, null]);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ clientId: "my-public-client" });
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)?.registration).toBeUndefined();
+			expect((await savedServer()).oauth?.clientId).toBe("my-public-client");
+		});
+
+		test("keeps a legacy stored client when registration is turned away", async () => {
+			acceptConnect();
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA, true);
+
+			await reauth();
+
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["legacy-client"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("legacy-secret");
 		});
 
 		test("keeps a configured client that the file pairs with its own secret", async () => {
