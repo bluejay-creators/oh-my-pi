@@ -997,6 +997,304 @@ describe("compound bash approval prompts", () => {
 	});
 });
 
+// Carried from fork PR #19 (A5) onto the native analyzer: plain double-quoted parameters in arguments,
+// and quoted multi-line bodies (which the analyzer already reads as one word).
+/* oxlint-disable no-template-curly-in-string -- shell parameter expansions, not JS templates */
+describe("bash approval parser false positives", () => {
+	const policyOf = (decision: ReturnType<typeof bashApproval>) =>
+		typeof decision === "object" ? decision.policy : undefined;
+
+	describe("plain parameter expansion in arguments", () => {
+		const settingsOverrides = {
+			"bash.patterns": [
+				{ match: "gh api *", approval: "allow" },
+				{ match: "curl -s *", approval: "allow" },
+				{ match: "git *", approval: "allow" },
+				{ match: "echo *", approval: "allow" },
+				{ match: "gh api * -X*", approval: "prompt" },
+			],
+		};
+
+		it("allows a read-only GET whose quoted URL holds $VAR or ${VAR}", () => {
+			for (const command of [
+				'gh api "repos/$OWNER/$REPO/pulls"',
+				'gh api "repos/${OWNER}/${REPO}/pulls?state=open"',
+				'curl -s "https://api.github.com/repos/$REPO/issues"',
+				'git log --oneline "main..$BRANCH"',
+			]) {
+				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("never lets a parameter supply an option, a subcommand or a repository the rule did not name", () => {
+			// Rules shaped like the live set: a broad allow per command, the mutating form prompting.
+			const rules = {
+				"bash.patterns": [
+					{ match: "git -C * fetch *", approval: "allow" },
+					{ match: "git *", approval: "allow" },
+					{ match: "gh api *", approval: "allow" },
+					{ match: "curl -s *", approval: "allow" },
+					{ match: "tar *", approval: "allow" },
+				],
+			};
+			for (const command of [
+				// The value starts the word, so it can be any option (`-XDELETE`, `--output=FILE`).
+				'gh api "$X" repos/o/r',
+				'curl -s "$URL"',
+				'git log --oneline "$BASE..HEAD"',
+				// A dash before the parameter: a visible option whose value the line does not state.
+				'git -C /tmp/r fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'git fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'tar -cf x.tar "--checkpoint-action=exec=sh $HOME" .',
+				// The subcommand or the repository comes from a parameter.
+				'git "$SUB" origin main',
+				'git "pu${X}" origin main',
+				'git -C "$D" fetch "$R"',
+				'git -C "/tmp/$D" status',
+			]) {
+				expect({ command, policy: policyOf(bashApproval(command, rules)) }).not.toEqual({
+					command,
+					policy: "allow",
+				});
+			}
+		});
+
+		it("still treats substitution, non-plain parameters and command-position variables as control", () => {
+			for (const command of [
+				// Unquoted expansions word-split and glob, so they stay control.
+				"gh api repos/$OWNER/$REPO/pulls",
+				"git log --oneline $BASE..HEAD",
+				"gh api repos/$REPO",
+				'gh api "repos/$IFS/pulls"',
+				'gh api "repos/${IFS}x"',
+				'gh api "repos/$(cat repo)/pulls"',
+				"gh api repos/`cat repo`/pulls",
+				'gh api "repos/`cat repo`/pulls"',
+				'gh api "repos/${REPO:-x}/pulls"',
+				'gh api "repos/${REPO/a/b}/pulls"',
+				'gh api "repos/$1/pulls"',
+				'gh api "repos/$@/pulls"',
+				'gh api "repos/$((1+1))/pulls"',
+				"$GH api repos/x",
+				"${GH} api repos/x",
+				"GH_HOST=$HOST gh api repos/x",
+				"gh api repos/$REPO; rm -rf x",
+				"gh api repos/$REPO > out",
+				"gh api repos/$REPO | sh",
+				"gh api repos/$REPO\nrm x",
+				"echo $X 'a; b' -c",
+			]) {
+				expect(policyOf(bashApproval(command, settingsOverrides))).not.toBe("allow");
+			}
+		});
+
+		it("does not let $IFS word-splitting slip past literal prompt rules", () => {
+			// Rules shaped like the live set: a literal prompt for the mutating form, then a broad allow.
+			const rules = {
+				"bash.patterns": [
+					{ match: "ghx run * -- api * -X*", approval: "prompt" },
+					{ match: "git -C * * remote", approval: "prompt" },
+					{ match: "ghx run * -- api *repos/*", approval: "allow" },
+					{ match: "git -C * remote", approval: "allow" },
+				],
+			};
+			for (const command of [
+				"ghx run personal -- api repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE",
+				"ghx run personal -- api repos/o/r/git/refs/heads/main$IFS-X${IFS}DELETE",
+				'ghx run personal -- api "repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE"',
+				"git -C .${IFS}push${IFS}origin${IFS}HEAD:main remote",
+				"git -C .$IFS'push'$IFS'origin' remote",
+				"ghx run personal -- api repos/o/r/git/refs/heads/$REF",
+				"bash -c 'ghx run personal -- api repos/o/r/git/refs/heads/main${IFS}-X${IFS}DELETE'",
+				"sh -c 'git -C .${IFS}push${IFS}origin${IFS}HEAD:main remote'",
+				`bash -c "sh -c 'ghx run personal -- api repos/o/r/git/refs/heads/main\${IFS}-X\${IFS}DELETE'"`,
+			]) {
+				expect(policyOf(bashApproval(command, rules))).not.toBe("allow");
+			}
+			// The literal forms prompt, and quoted plain variables still pass.
+			expect(bashApproval("ghx run personal -- api repos/o/r/git/refs/heads/main -X DELETE", rules)).toMatchObject({
+				policy: "prompt",
+			});
+			expect(bashApproval('ghx run personal -- api "repos/o/r/git/refs/heads/$REF"', rules)).toEqual(ALLOW);
+		});
+
+		it("keeps a matching prompt rule ahead of an earlier allow rule", () => {
+			expect(bashApproval('gh api "repos/$REPO" -X DELETE', settingsOverrides)).toMatchObject({
+				policy: "prompt",
+				reason: "Prompt required by bash pattern: gh api * -X*",
+			});
+		});
+
+		it("keeps $-expanded push arguments prompting", () => {
+			const pushRules = {
+				"bash.patterns": [
+					{ match: "git push origin *", approval: "allow" },
+					{ match: "git push*$*", approval: "prompt" },
+				],
+			};
+			expect(bashApproval("git push origin feature/x", pushRules)).toEqual(ALLOW);
+			for (const command of ["git push origin $BRANCH", 'git push origin "$BRANCH"', "git push origin ${B}:main"]) {
+				expect(bashApproval(command, pushRules)).toMatchObject({ policy: "prompt" });
+			}
+			// Even with no prompt rule, an expanded push never rides an allow.
+			const allowOnly = { "bash.patterns": [{ match: "git push origin *", approval: "allow" }] };
+			for (const command of ["git push origin $BRANCH", "git -C repo push origin ${BRANCH}"]) {
+				expect(policyOf(bashApproval(command, allowOnly))).not.toBe("allow");
+			}
+		});
+
+		it("never lets expansion ride an allow for shells, interpreters or shell builtins", () => {
+			const anything = { "bash.patterns": [{ match: "*", approval: "allow" }] };
+			for (const command of ["bash $SCRIPT", "sh -c $X", "env $X", "eval $X", "source $FILE", "sudo ls $DIR"]) {
+				expect(policyOf(bashApproval(command, anything))).not.toBe("allow");
+			}
+		});
+
+		it("keeps deny rules and critical patterns ahead of the relaxed allow", () => {
+			const rules = {
+				"bash.patterns": [
+					{ match: "rm *", approval: "allow" },
+					{ match: "rm -rf *", approval: "deny" },
+				],
+			};
+			expect(bashApproval("rm -rf $HOME/x", rules)).toMatchObject({ policy: "deny" });
+			expect(bashApproval('rm -f "/tmp/$NAME"', rules)).toEqual(ALLOW);
+			expect(policyOf(bashApproval('rm -f "$TMPDIR/x"', rules))).not.toBe("allow");
+			expect(bashApproval("sudo rm $X", { "bash.patterns": [{ match: "sudo *", approval: "allow" }] })).toEqual(
+				CRITICAL,
+			);
+		});
+	});
+
+	describe("quoted multi-line arguments", () => {
+		const settingsOverrides = {
+			"bash.patterns": [
+				{ match: "bd comments add *", approval: "allow" },
+				{ match: "git *", approval: "allow" },
+				{ match: "rm *", approval: "deny" },
+				{ match: "git push *", approval: "prompt" },
+			],
+		};
+
+		it("reads a quoted multi-line body as one argument", () => {
+			for (const command of [
+				'bd comments add bd-123 "Line one.\nLine two.\n-> see the - parse code here\n| a | b |"',
+				"bd comments add bd-123 'first; second\n-> third & fourth\n(done) > next'",
+			]) {
+				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("does not let body text that names a denied or prompting command trigger it", () => {
+			expect(
+				bashApproval('bd comments add bd-1 "next:\nrm -rf build\ngit push origin main"', settingsOverrides),
+			).toEqual(ALLOW);
+		});
+
+		it("still flags real reinterpreting options and real control outside quotes", () => {
+			for (const command of [
+				"git -c alias.x='!touch /tmp/pwn; printf ok' x",
+				'git -c alias.x="!touch /tmp/pwn\nprintf ok" x',
+				"git --exec-path 'x' -c 'core.pager=less; rm x' log",
+				'bd comments add bd-1 "body"\nrm -rf x',
+				'bd comments add bd-1 "body"; rm x',
+				'bd comments add bd-1 "unterminated',
+				'bd comments add bd-1 "uses `date` here"',
+				'bd comments add bd-1 "uses $(date) here"',
+			]) {
+				expect(policyOf(bashApproval(command, settingsOverrides))).not.toBe("allow");
+			}
+		});
+	});
+});
+
+/* oxlint-enable no-template-curly-in-string */
+
+// A quoted word that also holds an expansion reaches the analyzer's segments raw (`"-rf${X}"`), so rules
+// anchored on a literal word start missed it in every mode, yolo included; the deployed matcher caught it.
+/* oxlint-disable no-template-curly-in-string -- shell parameter expansions, not JS templates */
+describe("literal restriction rules against quoted expansions", () => {
+	const policyOf = (decision: ReturnType<typeof bashApproval>) =>
+		typeof decision === "object" ? decision.policy : undefined;
+	const rules = patterns(
+		["rm -*r* /home/example/*", "prompt"],
+		["ghx run * -- api * -X*", "prompt"],
+		["curl * -o /etc/*", "deny"],
+		["ghx run * -- api *", "allow"],
+	);
+
+	it("prompts or denies when a quoted word holding an expansion matches the literal rule", () => {
+		for (const [command, decision] of [
+			['rm -rf "/home/example/x${NOPE}"', prompted("rm -*r* /home/example/*")],
+			['rm "-rf${NOPE}" /home/example/x', prompted("rm -*r* /home/example/*")],
+			['rm -rf "/home/example/x`true`"', prompted("rm -*r* /home/example/*")],
+			[
+				'ghx run personal -- api repos/o/r/git/refs/heads/main "-XDELETE${NOPE}"',
+				prompted("ghx run * -- api * -X*"),
+			],
+			['curl -s https://example.invalid -o "/etc/x$Y"', denied("curl * -o /etc/*")],
+			// A default, assigned or alternate value is a word the expansion can become.
+			['rm -rf "${NOPE:-/home/example/x}"', prompted("rm -*r* /home/example/*")],
+			["rm -rf ${NOPE=/home/example/x}", prompted("rm -*r* /home/example/*")],
+			['rm "${F:+-rf}" /home/example/x', prompted("rm -*r* /home/example/*")],
+		] as const) {
+			expect({ command, decision: bashApproval(command, rules) }).toEqual({ command, decision });
+			expect(resolveApproval(createBashTool(rules), { command }, "yolo").policy).toBe(decision.policy);
+		}
+	});
+
+	it("still reads quoted text that names a restricted command as data", () => {
+		for (const command of ['echo "rm -rf /home/example/x${NOPE}"', 'ghx run personal -- api "repos/$O/r"']) {
+			expect(policyOf(bashApproval(command, rules))).not.toBe("prompt");
+		}
+	});
+
+	it("keeps a here-document body data in a line that holds an expansion", () => {
+		const withEnvDeny = patterns(["env", "deny"], ["rm -*r* /home/example/*", "prompt"]);
+		for (const command of [
+			"cat > /tmp/n.md <<'EOF'\nsteps:\nenv\ncost $5\nEOF",
+			"cat <<EOF\nrm -rf /home/example/x\n$HOME\nEOF",
+			"cat > run.sh <<'EOF'\nenv\nexec tool \"$@\"\nEOF",
+		]) {
+			expect({ command, policy: policyOf(bashApproval(command, withEnvDeny)) }).toEqual({
+				command,
+				policy: undefined,
+			});
+			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
+		}
+		// Nor in a command substitution, whose body may hold a stray parenthesis.
+		for (const command of [
+			"x=$(cat <<'EOF'\nenv\nEOF\n)",
+			"x=$(cat <<'EOF'\n:)\nenv\nEOF\n)",
+			"x=$(cat <<-EOF\n\tenv\n\tEOF\n)",
+			"body=$(cat <<'EOF'\nSteps\nrm -rf /home/example/x\nEOF\n); gh pr create --body \"$body\"",
+		]) {
+			expect({ command, policy: policyOf(bashApproval(command, withEnvDeny)) }).toEqual({
+				command,
+				policy: undefined,
+			});
+			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
+		}
+		// The command inside a substitution is a segment of its own, so it is still matched.
+		for (const command of [
+			'x=$(rm "-rf${N}" /home/example/x)',
+			'rm -rf "/home/example/x$(true)"',
+			'echo "$(echo "$(rm -rf "/home/example/x$N")")"',
+		]) {
+			expect(bashApproval(command, withEnvDeny)).toEqual(prompted("rm -*r* /home/example/*"));
+		}
+		expect(bashApproval('x="$(env)$N"', withEnvDeny)).toEqual(denied("env"));
+		// A command substitution in an unquoted body runs, so it is still matched.
+		for (const command of [
+			"cat <<EOF\n$(rm -rf /home/example/x)\nEOF",
+			'cat <<EOF\n$(rm "-rf${N}" /home/example/x)\nEOF',
+		]) {
+			expect(bashApproval(command, withEnvDeny)).toEqual(prompted("rm -*r* /home/example/*"));
+		}
+	});
+});
+/* oxlint-enable no-template-curly-in-string */
+
 describe("resolveApprovalFromContext", () => {
 	it("fails closed to always-ask with no grant when context is missing", () => {
 		for (const context of [undefined, null, {}]) {

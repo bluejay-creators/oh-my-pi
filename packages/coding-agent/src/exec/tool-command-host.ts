@@ -1,21 +1,23 @@
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
-import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
+import { analyzeBashApproval, type ShellCommandRequest, type ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
 import { specialToolCommands } from "../tools/resolve";
+import { lexShellCommand } from "../tools/shell-tokenize";
 import {
 	dispatchToolCommand,
+	isToolCommandName,
 	resolveMountedToolCommand,
 	type ToolCommandDispatch,
 	type ToolCommandState,
 } from "../tools/tool-commands";
 import { throwIfAborted } from "../tools/tool-errors";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
-import { requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
+import { isLiteralToolArgv, requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
 
 /** Argument names whose values are filesystem paths (`path`, `paths`, `file_path`, `filePath`, `cwd`, …). */
 const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
@@ -98,6 +100,69 @@ export function toolCommandNames(session: ToolSession): string[] {
 	return [...names];
 }
 
+/** The tool a session command runs: a special command while the transport is active, else a mounted tool. */
+function resolveCommandTool(session: ToolSession, name: string): { tool: Tool; special: boolean } | undefined {
+	const special = commandTransportActive(session)
+		? specialToolCommands(session).find(tool => tool.name === name)
+		: undefined;
+	if (special) return { tool: special, special: true };
+	const mounted = session.toolCommands ? resolveMountedToolCommand(session.toolCommands, name) : undefined;
+	return mounted ? { tool: mounted, special: false } : undefined;
+}
+
+/** C0 controls other than tab and newline, and DEL: bytes that can hide text on the approval card. */
+const HIDING_CONTROL_CHARACTER = /[\u0000-\u0008\u000b-\u001f\u007f]/u;
+
+/**
+ * The argv of `command` when it parses, as bash and as zsh alike, to one simple command of literal
+ * words: no operator, pipeline, redirection, assignment, comment, keyword, expansion, glob, brace or
+ * tilde. Both dialects are asked because the session shell can switch emulation between calls; they
+ * must agree on every word.
+ */
+function literalSimpleCommandArgv(command: string): string[] | undefined {
+	if (HIDING_CONTROL_CHARACTER.test(command)) return undefined;
+	let argv: string[] | undefined;
+	for (const dialect of ["bash", "zsh"] as const) {
+		const analysis = analyzeBashApproval(command, dialect);
+		const simple = analysis.single;
+		if (!analysis.valid || analysis.hasComment || !simple?.strictlyLiteral || simple.assignNames.length > 0) {
+			return undefined;
+		}
+		if (argv && (argv.length !== simple.argv.length || argv.some((word, i) => word !== simple.argv[i]))) {
+			return undefined;
+		}
+		argv = simple.argv;
+	}
+	return argv;
+}
+
+/**
+ * Whether `command` is exactly one session tool command whose arguments are inert data: it parses to
+ * a single simple command of literal words ({@link literalSimpleCommandArgv}), its name is a tool
+ * command the shell hands to the session rather than a builtin or keyword, and its arguments bind to
+ * that tool's schema from their literal words alone ({@link isLiteralToolArgv}). Anything else is
+ * shell work, including several tool commands joined by operators and arguments that name a `-` or
+ * `@FILE` source. The tool still passes its own approval when it runs.
+ */
+export function isLiteralToolCommandLine(session: ToolSession, command: string): boolean {
+	const names = toolCommandNames(session);
+	// Only a line that starts with a tool name reaches the native parser, so ordinary bash calls keep
+	// running without it (a stale addon), and a parser failure keeps the shell's gate.
+	const first = lexShellCommand(command).find(token => token.kind === "word");
+	if (!first || !names.includes(first.value)) return false;
+	let argv: string[] | undefined;
+	try {
+		argv = literalSimpleCommandArgv(command);
+	} catch {
+		return false;
+	}
+	if (!argv || argv.length === 0) return false;
+	const [name, ...args] = argv;
+	if (!isToolCommandName(name) || !names.includes(name)) return false;
+	const resolved = resolveCommandTool(session, name);
+	return resolved !== undefined && isLiteralToolArgv(toolWireSchema(resolved.tool), args);
+}
+
 /** Single-tool state that runs a special command through the shared validation and dispatch path. */
 function specialCommandState(state: ToolCommandState, special: Tool): ToolCommandState {
 	const decorate = state.decorateExecution;
@@ -166,15 +231,13 @@ export function createToolCommandHandler(options: {
 		};
 
 		const state = session.toolCommands;
-		const special = commandTransportActive(session)
-			? specialToolCommands(session).find(tool => tool.name === name)
-			: undefined;
-		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
-		if (!state || !tool) {
+		const resolved = resolveCommandTool(session, name);
+		if (!state || !resolved) {
 			onDispatch?.(fallback, index);
 			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
 		}
-		const dispatchState = special ? specialCommandState(state, special) : state;
+		const { tool, special } = resolved;
+		const dispatchState = special ? specialCommandState(state, tool) : state;
 
 		let dispatch: ToolCommandDispatch | undefined;
 		const host: ToolCliHost = {
