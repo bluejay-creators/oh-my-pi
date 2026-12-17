@@ -1855,6 +1855,9 @@ export class EventController {
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
+		// A `!`/`$` run queued while a wake's prompt was in flight came first. A typed prompt
+		// moves queued runs itself; a mailbox or extension wake has only this point.
+		if (!this.#isFocusedWorkerWhileMainRuns()) this.ctx.flushPendingExecRuns();
 		// A run with no user prompt in it (synthetic-only: `/goal` kickoff,
 		// approved-plan execution) must not measure prompt→yield from an unrelated
 		// earlier prompt. Normal user turns reseed via message_start before
@@ -3218,7 +3221,19 @@ export class EventController {
 		await this.ctx.flushPendingModelSwitch();
 		// Nothing streams now, so a command issued from here mounts immediately;
 		// earlier queued panels would otherwise render out of order much later.
-		this.ctx.flushPendingCommandOutput();
+		if (!this.#isFocusedWorkerWhileMainRuns()) {
+			this.ctx.flushPendingCommandOutput();
+			this.ctx.flushPendingExecRuns();
+		}
+	}
+
+	/**
+	 * The viewed session is a focused worker and main's run goes on. Queued command output and
+	 * `!`/`$` runs wait for main, so the worker's loop boundaries must not move them into the
+	 * worker's view: the same exception `agent_end` makes with `focusedWorkerEnd`.
+	 */
+	#isFocusedWorkerWhileMainRuns(): boolean {
+		return this.ctx.viewSession !== this.ctx.session && this.ctx.session.isRunActive;
 	}
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
@@ -3398,7 +3413,12 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
+		if (!options?.focusedWorkerEnd) {
+			this.ctx.flushPendingCommandOutput();
+			// `!`/`$` runs queued during the turn move too: a run with no typed prompt after it
+			// (a mailbox or extension wake) would otherwise keep them pinned below the composer.
+			this.ctx.flushPendingExecRuns();
+		}
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
