@@ -642,6 +642,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			scope: flow.grantedScope,
 			expiresInferred: flow.expiresInferred,
 			registration: flow.registration,
+			unregisteredClient: flow.registration ? undefined : true,
 		};
 
 		await opts.authStorage.credentials.set(credentialId, oauthCredential);
@@ -826,9 +827,13 @@ export async function reauthorizeMcpServer(
 				}
 			: undefined;
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
-	// A legacy row (client id, no recorded registration) cannot prove its
-	// client still matches; when the server offers registration, register anew.
-	const legacyStoredClientId = storedClientId && !cachedClient && oauth.registrationUrl ? storedClientId : undefined;
+	// A legacy row (client id, no recorded registration, stored before they
+	// were recorded) cannot prove its client still matches; when the server
+	// offers registration, register anew.
+	const legacyStoredClientId =
+		storedClientId && !cachedClient && !existingCredential?.unregisteredClient && oauth.registrationUrl
+			? storedClientId
+			: undefined;
 	// Reauth echoed a legacy row's client id into the file too, so the same id
 	// there is that echo, unless the file pairs it with a client secret, which
 	// a registered client never writes back: then it is the user's own client.

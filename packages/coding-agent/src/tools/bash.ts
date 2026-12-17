@@ -438,12 +438,135 @@ function matchAllowOrRestrictionRule(
 
 /** A character that can start an expansion the analyzer leaves raw in its segments. */
 const EXPANSION_SOURCE_RE = /[$`]/u;
-/** `${NAME:-word}` and its `-`, `=`, `+` kin: the expansion can be `word`, which a rule may name. */
+/**
+ * `${NAME:-word}` and its `-`, `:=`, `=`, `:+`, `+` kin: the expansion can be `word`, which a rule may name.
+ * Not unfolded, so a literal rule cannot see what they become: a bare `${NAME}` or `$NAME`, positional and
+ * special parameters (`${1:-word}`, `${@:-word}`), array elements (`${A[0]:-word}`), indirection
+ * (`${!NAME}`), other operators (`${NAME:?word}`, `${NAME#…}`, `${NAME/…}`), and a `word` that holds
+ * braces, such as a nested `${A:-${B:-word}}`.
+ */
 const PARAMETER_WORD_EXPANSION_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^{}]*)\}/gu;
 
-/** Quote-decoded segments of an analyzer segment, plus each with `${NAME:-word}` read as its `word`. */
+/** A here-document operator at the start of a string: `<<` or `<<-`, then the delimiter, quoted or not. */
+const HEREDOC_OPERATOR_RE = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))/u;
+
+/** Index just past the backquote that closes a span starting at `start`, or the end of `text`. */
+function backquotedEnd(text: string, start: number): number {
+	for (let i = start; i < text.length; i++) {
+		if (text[i] === "\\") i++;
+		else if (text[i] === "`") return i + 1;
+	}
+	return text.length;
+}
+
+/** Index just past the `"` that closes a string starting at `start`, skipping the substitutions inside. */
+function doubleQuotedEnd(text: string, start: number): number {
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\\") i += 2;
+		else if (ch === '"') return i + 1;
+		else if (ch === "$" && text[i + 1] === "(") i = commandSubstitutionEnd(text, i + 2);
+		else if (ch === "`") i = backquotedEnd(text, i + 1);
+		else i++;
+	}
+	return text.length;
+}
+
+/** Index just past the delimiter lines of the here-document bodies that start at `start`, in order. */
+function heredocBodiesEnd(
+	text: string,
+	start: number,
+	heredocs: readonly { delimiter: string; stripTabs: boolean }[],
+): number {
+	let i = start;
+	for (const { delimiter, stripTabs } of heredocs) {
+		while (i < text.length) {
+			const newline = text.indexOf("\n", i);
+			const line = text.slice(i, newline < 0 ? text.length : newline);
+			i = newline < 0 ? text.length : newline + 1;
+			if ((stripTabs ? line.replace(/^\t+/u, "") : line) === delimiter) break;
+		}
+	}
+	return i;
+}
+
+/**
+ * Index just past the `)` that closes a `$(` whose text starts at `start`, or the end of `text`. Quotes,
+ * nested parentheses and here-document bodies, which may hold any character, are skipped.
+ */
+function commandSubstitutionEnd(text: string, start: number): number {
+	let depth = 1;
+	let heredocs: { delimiter: string; stripTabs: boolean }[] = [];
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\\") {
+			i += 2;
+		} else if (ch === "'") {
+			const close = text.indexOf("'", i + 1);
+			i = close < 0 ? text.length : close + 1;
+		} else if (ch === '"') {
+			i = doubleQuotedEnd(text, i + 1);
+		} else if (ch === "`") {
+			i = backquotedEnd(text, i + 1);
+		} else if (ch === "<" && text.startsWith("<<", i) && text[i + 2] !== "<") {
+			const operator = HEREDOC_OPERATOR_RE.exec(text.slice(i));
+			if (operator) {
+				heredocs.push({ delimiter: operator[2] ?? operator[3] ?? operator[4]!, stripTabs: operator[1] === "-" });
+				i += operator[0].length;
+			} else {
+				i += 2;
+			}
+		} else if (ch === "\n" && heredocs.length > 0) {
+			i = heredocBodiesEnd(text, i + 1, heredocs);
+			heredocs = [];
+		} else {
+			if (ch === "(") depth++;
+			else if (ch === ")" && --depth === 0) return i + 1;
+			i++;
+		}
+	}
+	return text.length;
+}
+
+/**
+ * `segment` with each `$( … )` and backquoted span removed. The analyzer gives the command inside one a
+ * segment of its own, so its text, a here-document body included, is no word of this segment.
+ */
+function withoutCommandSubstitutions(segment: string): string {
+	let out = "";
+	let inDouble = false;
+	let i = 0;
+	while (i < segment.length) {
+		const ch = segment[i]!;
+		if (ch === "\\") {
+			out += segment.slice(i, i + 2);
+			i += 2;
+		} else if (ch === "'" && !inDouble) {
+			const close = segment.indexOf("'", i + 1);
+			const end = close < 0 ? segment.length : close + 1;
+			out += segment.slice(i, end);
+			i = end;
+		} else if (ch === "$" && segment[i + 1] === "(") {
+			i = commandSubstitutionEnd(segment, i + 2);
+		} else if (ch === "`") {
+			i = backquotedEnd(segment, i + 1);
+		} else {
+			if (ch === '"') inDouble = !inDouble;
+			out += ch;
+			i++;
+		}
+	}
+	return out;
+}
+
+/**
+ * Quote-decoded segments of an analyzer segment, its command substitutions removed, plus each with
+ * `${NAME:-word}` read as its `word`.
+ */
 function decodedRestrictionSegments(segment: string): string[] {
-	return fallbackBashRestrictionSegments(segment).flatMap(decoded => {
+	return fallbackBashRestrictionSegments(withoutCommandSubstitutions(segment)).flatMap(decoded => {
 		const asWord = decoded.replace(PARAMETER_WORD_EXPANSION_RE, "$1");
 		return asWord === decoded ? [decoded] : [decoded, asWord];
 	});
