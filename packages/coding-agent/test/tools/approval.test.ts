@@ -1262,6 +1262,28 @@ describe("literal restriction rules against quoted expansions", () => {
 			});
 			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
 		}
+		// Nor in a command substitution, whose body may hold a stray parenthesis.
+		for (const command of [
+			"x=$(cat <<'EOF'\nenv\nEOF\n)",
+			"x=$(cat <<'EOF'\n:)\nenv\nEOF\n)",
+			"x=$(cat <<-EOF\n\tenv\n\tEOF\n)",
+			"body=$(cat <<'EOF'\nSteps\nrm -rf /home/example/x\nEOF\n); gh pr create --body \"$body\"",
+		]) {
+			expect({ command, policy: policyOf(bashApproval(command, withEnvDeny)) }).toEqual({
+				command,
+				policy: undefined,
+			});
+			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
+		}
+		// The command inside a substitution is a segment of its own, so it is still matched.
+		for (const command of [
+			'x=$(rm "-rf${N}" /home/example/x)',
+			'rm -rf "/home/example/x$(true)"',
+			'echo "$(echo "$(rm -rf "/home/example/x$N")")"',
+		]) {
+			expect(bashApproval(command, withEnvDeny)).toEqual(prompted("rm -*r* /home/example/*"));
+		}
+		expect(bashApproval('x="$(env)$N"', withEnvDeny)).toEqual(denied("env"));
 		// A command substitution in an unquoted body runs, so it is still matched.
 		for (const command of [
 			"cat <<EOF\n$(rm -rf /home/example/x)\nEOF",
