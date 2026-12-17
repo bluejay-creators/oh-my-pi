@@ -836,10 +836,16 @@ export async function reauthorizeMcpServer(
 		legacyStoredClientId && configuredClientSecret === undefined && runtimeAuth?.clientSecret === undefined
 			? legacyStoredClientId
 			: undefined;
-	const notCachedClient = (clientId: string | undefined): string | undefined =>
-		clientId && (clientId === cachedClient?.clientId || clientId === legacyEchoClientId) ? undefined : clientId;
-	const configuredClientId = notCachedClient(runtimeBaseConfig.oauth?.clientId?.trim() || undefined);
-	const persistedClientId = notCachedClient(runtimeAuth?.clientId?.trim() || undefined);
+	const rawConfiguredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
+	const rawPersistedClientId = runtimeAuth?.clientId?.trim() || undefined;
+	const notCachedClient = (clientId: string | undefined, mayEchoLegacy: boolean): string | undefined =>
+		clientId && (clientId === cachedClient?.clientId || (mayEchoLegacy && clientId === legacyEchoClientId))
+			? undefined
+			: clientId;
+	// Reauth writes `oauth.clientId` only beside the same `auth.clientId`; an
+	// `oauth.clientId` without that pair is the user's own client, kept as is.
+	const configuredClientId = notCachedClient(rawConfiguredClientId, rawConfiguredClientId === rawPersistedClientId);
+	const persistedClientId = notCachedClient(rawPersistedClientId, true);
 	const reusableStoredClientId = cachedClient || legacyStoredClientId ? undefined : storedClientId;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
