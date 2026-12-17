@@ -438,7 +438,13 @@ function matchAllowOrRestrictionRule(
 
 /** A character that can start an expansion the analyzer leaves raw in its segments. */
 const EXPANSION_SOURCE_RE = /[$`]/u;
-/** `${NAME:-word}` and its `-`, `=`, `+` kin: the expansion can be `word`, which a rule may name. */
+/**
+ * `${NAME:-word}` and its `-`, `:=`, `=`, `:+`, `+` kin: the expansion can be `word`, which a rule may name.
+ * Not unfolded, so a literal rule cannot see what they become: a bare `${NAME}` or `$NAME`, positional and
+ * special parameters (`${1:-word}`, `${@:-word}`), array elements (`${A[0]:-word}`), indirection
+ * (`${!NAME}`), other operators (`${NAME:?word}`, `${NAME#…}`, `${NAME/…}`), and a `word` that holds
+ * braces, such as a nested `${A:-${B:-word}}`.
+ */
 const PARAMETER_WORD_EXPANSION_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^{}]*)\}/gu;
 
 /** A here-document operator at the start of a string: `<<` or `<<-`, then the delimiter, quoted or not. */
