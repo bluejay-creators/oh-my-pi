@@ -1233,6 +1233,10 @@ describe("literal restriction rules against quoted expansions", () => {
 				prompted("ghx run * -- api * -X*"),
 			],
 			['curl -s https://example.invalid -o "/etc/x$Y"', denied("curl * -o /etc/*")],
+			// A default, assigned or alternate value is a word the expansion can become.
+			['rm -rf "${NOPE:-/home/example/x}"', prompted("rm -*r* /home/example/*")],
+			["rm -rf ${NOPE=/home/example/x}", prompted("rm -*r* /home/example/*")],
+			['rm "${F:+-rf}" /home/example/x', prompted("rm -*r* /home/example/*")],
 		] as const) {
 			expect({ command, decision: bashApproval(command, rules) }).toEqual({ command, decision });
 			expect(resolveApproval(createBashTool(rules), { command }, "yolo").policy).toBe(decision.policy);

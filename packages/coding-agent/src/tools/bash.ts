@@ -438,11 +438,22 @@ function matchAllowOrRestrictionRule(
 
 /** A character that can start an expansion the analyzer leaves raw in its segments. */
 const EXPANSION_SOURCE_RE = /[$`]/u;
+/** `${NAME:-word}` and its `-`, `=`, `+` kin: the expansion can be `word`, which a rule may name. */
+const PARAMETER_WORD_EXPANSION_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^{}]*)\}/gu;
+
+/** Quote-decoded segments of an analyzer segment, plus each with `${NAME:-word}` read as its `word`. */
+function decodedRestrictionSegments(segment: string): string[] {
+	return fallbackBashRestrictionSegments(segment).flatMap(decoded => {
+		const asWord = decoded.replace(PARAMETER_WORD_EXPANSION_RE, "$1");
+		return asWord === decoded ? [decoded] : [decoded, asWord];
+	});
+}
 
 /**
  * Segments `deny` and `prompt` rules match. The analyzer keeps a word that holds an expansion raw, quotes
  * included (`rm "-rf${X}" /home/u/x`), so a rule anchored on a literal word start (`rm -*r* /home/u/*`)
- * would miss it; each such segment is also given quote-decoded, the view the rule was written against.
+ * would miss it; each such segment is also given quote-decoded, the view the rule was written against,
+ * and with a `${NAME:-word}` expansion read as the `word` it can become.
  * Only the analyzer's segments are decoded, never the whole line, so a here-document body stays data
  * (a command substitution in an unquoted body is a segment of its own). A parse the analyzer could not
  * finish falls back to the whole line's tokenizer segments. Extra segments only ever add restrictions.
@@ -451,7 +462,7 @@ function restrictionSegmentsFor(text: string, segments: readonly string[], incom
 	if (incomplete) return [...segments, ...fallbackBashRestrictionSegments(text)];
 	const decoded = segments
 		.filter(segment => EXPANSION_SOURCE_RE.test(segment))
-		.flatMap(segment => fallbackBashRestrictionSegments(segment));
+		.flatMap(segment => decodedRestrictionSegments(segment));
 	return decoded.length > 0 ? [...segments, ...decoded] : segments;
 }
 
