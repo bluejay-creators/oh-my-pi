@@ -7,7 +7,11 @@
 #      prebuilt linux-x64 addon upstream publishes to npm for the version in packages/natives/package.json, sha256
 #      pinned (it matches the registry's sha512 integrity). When an upstream sync moves that version, this fails with
 #      the line to update. Native code changed after that release is not what the tests run against.
-#   3. As an unprivileged user that owns the checkout: bun install --frozen-lockfile, then the repo's own commands:
+#   3. GitHub CLI: the official release tarball, version and sha256 pinned (sha256 from the release's
+#      gh_<version>_checksums.txt). Upstream's suite assumes `gh` is installed, as on a developer machine: the
+#      @git mention source returns early without it (test/autocomplete/unified-mentions.test.ts). It is never
+#      authenticated here; nothing in the run has a token.
+#   4. As an unprivileged user that owns the checkout: bun install --frozen-lockfile, then the repo's own commands:
 #      `bun run check:ts` (oxlint, oxfmt --check, tsgo per package: upstream's ci:check:full) and
 #      `bun run test:ts` (scripts/ci-test-ts.ts local-ts: every TS package suite, no Rust tests).
 set -euo pipefail
@@ -15,6 +19,8 @@ bun_version=1.4.4
 bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 natives_version=19.6.1
 natives_sha256=0c773cba0f6b4a5a0ee57d68cd17f501650bfa0b4fd5b0a63400bc7a83f3f587
+gh_version=2.106.0
+gh_sha256=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
 
 curl -fsSLo /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-x64.zip"
 echo "$bun_sha256  /tmp/bun.zip" | sha256sum -c -
@@ -22,6 +28,14 @@ python3 -m zipfile -e /tmp/bun.zip /tmp/bun
 install -m 0755 /tmp/bun/bun-linux-x64/bun /usr/local/bin/bun
 rm -rf /tmp/bun /tmp/bun.zip
 bun --version
+
+curl -fsSLo /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v$gh_version/gh_${gh_version}_linux_amd64.tar.gz"
+echo "$gh_sha256  /tmp/gh.tgz" | sha256sum -c -
+mkdir /tmp/gh
+tar -xzf /tmp/gh.tgz -C /tmp/gh --no-same-owner
+install -m 0755 "/tmp/gh/gh_${gh_version}_linux_amd64/bin/gh" /usr/local/bin/gh
+rm -rf /tmp/gh /tmp/gh.tgz
+gh --version
 
 want=$(python3 -c 'import json; print(json.load(open("packages/natives/package.json"))["version"])')
 if [ "$want" != "$natives_version" ]; then
