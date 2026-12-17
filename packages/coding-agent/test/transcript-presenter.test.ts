@@ -960,6 +960,43 @@ describe("extension transcript presenters", () => {
 			await mode.eventController.handleEvent({ type: "agent_start" });
 			expectMoved();
 		});
+
+		it("but not at a focused worker's loop boundaries while main's run goes on", async () => {
+			// Regression guard: a worker's `agent_start` or `agent_pause` mounted main's queued run
+			// into the worker's view while main still streamed; the worker's `agent_end` already kept it.
+			await queueRun();
+			// A distinct view session that still answers as the main session (getters run on the target).
+			const worker = new Proxy(session, {
+				get(target, key) {
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			Object.defineProperty(mode, "viewSession", { configurable: true, get: () => worker });
+			Object.defineProperty(session, "isRunActive", { configurable: true, get: () => true });
+			const expectKept = () => {
+				expect(pending()).toContain("echo queued");
+				expect(chat()).not.toContain("echo queued");
+			};
+			try {
+				await mode.eventController.handleEvent({ type: "agent_start" });
+				expectKept();
+				await mode.eventController.handleEvent({
+					type: "agent_pause",
+					messages: [],
+					yielded: true,
+					awaiting: false,
+				});
+				expectKept();
+				await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+				expectKept();
+			} finally {
+				Reflect.deleteProperty(mode, "viewSession");
+				Reflect.deleteProperty(session, "isRunActive");
+			}
+			await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+			expectMoved();
+		});
 	});
 
 	it("draws a `!` run in full while every block is expanded, live and resumed", async () => {
