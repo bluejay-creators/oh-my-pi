@@ -43,7 +43,12 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
-import { directlyScheduled, grantLocalApprovalForeground, type LocalApprovalTarget, localTurnSignature } from "../../tools/local-approval";
+import {
+	directlyScheduled,
+	grantLocalApprovalForeground,
+	type LocalApprovalTarget,
+	localTurnSignature,
+} from "../../tools/local-approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -85,7 +90,7 @@ import type {
 	ContextUsage,
 	Extension,
 	ExtensionActions,
-ExtensionAgentIdentity,
+	ExtensionAgentIdentity,
 	ExtensionAsyncJobAccess,
 	ExtensionAnnotationsAPI,
 	ExtensionAnnotationsFactory,

@@ -330,21 +330,34 @@ describe("native ask preapproval with a real ExtensionRunner and BashTool", () =
 		try {
 			const settings = Settings.isolated({ "tools.approvalMode": "write" });
 			let prompts = 0;
-			const runner = runnerFor(root.path(), settings, async () => { prompts++; return "once"; });
+			const runner = runnerFor(root.path(), settings, async () => {
+				prompts++;
+				return "once";
+			});
 			const session = { ...testSession(root.path(), settings, runner), asyncJobManager: jobs, timedPromotion: true };
 			const manager = records(runner);
 			const bash = new BashTool(session) as never;
 			const wrapped = new ExtensionToolWrapper(bash, runner);
 			const context = directContext("ask-1", 1, "ask", undefined, manager);
 			Object.assign(context, {
-				hasUI: true, approvalBroker: runner.approvalBroker, abort: () => {},
-				ui: { formDialog: async (_html: string, options?: ExtensionUIDialogOptions) => {
-					(options as OfferOptions | undefined)?.[localApprovalOption]?.approve();
-					return { data: { answer: "yes" } };
-				} } as unknown as ExtensionUIContext,
+				hasUI: true,
+				approvalBroker: runner.approvalBroker,
+				abort: () => {},
+				ui: {
+					formDialog: async (_html: string, options?: ExtensionUIDialogOptions) => {
+						(options as OfferOptions | undefined)?.[localApprovalOption]?.approve();
+						return { data: { answer: "yes" } };
+					},
+				} as unknown as ExtensionUIContext,
 			});
 			const operation = { command: "echo allowed; sleep 1.1; echo allowed", timeout: 2, pty: false } as const;
-			const ordinary = await wrapped.execute("ordinary-bash", operation, undefined, undefined, directContext("ordinary-bash", 1, "ordinary"));
+			const ordinary = await wrapped.execute(
+				"ordinary-bash",
+				operation,
+				undefined,
+				undefined,
+				directContext("ordinary-bash", 1, "ordinary"),
+			);
 			expect((ordinary.details as BashToolDetails | undefined)?.async?.state).toBe("running");
 			expect(prompts).toBe(1);
 			const job = jobs.getRunningJobs()[0];
@@ -353,16 +366,30 @@ describe("native ask preapproval with a real ExtensionRunner and BashTool", () =
 			jobs.acknowledgeDeliveries([job.id]);
 			expect(jobs.getRunningJobs()).toEqual([]);
 			manager.appendMessage(assistantMessage());
-			await new AskTool(session).execute("ask-1", { html: FORM, preapprove: operation }, undefined, undefined, context);
+			await new AskTool(session).execute(
+				"ask-1",
+				{ html: FORM, preapprove: operation },
+				undefined,
+				undefined,
+				context,
+			);
 			const next = assistantMessage();
 			manager.appendMessage(next);
 			session.live.emit({ type: "turn_start" });
 			session.live.emit({ type: "message_end", message: next });
 			const schedule = { batchId: "bash-batch", index: 0, total: 1, toolCalls: [{ id: "bash-1", name: "bash" }] };
-			const run = await wrapped.execute("bash-1", operation, undefined, undefined, directContext("bash-1", 1, "bash-batch", schedule, manager));
+			const run = await wrapped.execute(
+				"bash-1",
+				operation,
+				undefined,
+				undefined,
+				directContext("bash-1", 1, "bash-batch", schedule, manager),
+			);
 			expect((run.details as BashToolDetails | undefined)?.async).toBeUndefined();
-			expect(run.content[0]).toMatchObject({ text: expect.stringContaining(`allowed
-allowed`) });
+			expect(run.content[0]).toMatchObject({
+				text: expect.stringContaining(`allowed
+allowed`),
+			});
 			expect(jobs.getRunningJobs()).toEqual([]);
 			expect(prompts).toBe(1);
 		} finally {
@@ -388,7 +415,7 @@ allowed`) });
 			approvalBroker: runner.approvalBroker,
 			abort: () => {},
 			ui: {
-formDialog: async (_html: string, options?: ExtensionUIDialogOptions) => {
+				formDialog: async (_html: string, options?: ExtensionUIDialogOptions) => {
 					(options as OfferOptions | undefined)?.[localApprovalOption]?.approve();
 					return { data: { answer: "yes" } };
 				},
@@ -520,7 +547,12 @@ describe("LocalApprovalStore isolation", () => {
 		]) {
 			const live = lifecycle();
 			const manager = SessionManager.inMemory(session.cwd);
-			const owner = { ...session, getSessionFile: () => "test-session-file", sessionManager: manager, getAgentSession: () => live.handle };
+			const owner = {
+				...session,
+				getSessionFile: () => "test-session-file",
+				sessionManager: manager,
+				getAgentSession: () => live.handle,
+			};
 			manager.appendMessage(assistantMessage());
 			const store = new LocalApprovalStore();
 			store.attach(() => true);
@@ -531,7 +563,12 @@ describe("LocalApprovalStore isolation", () => {
 		}
 		const live = lifecycle();
 		const manager = SessionManager.inMemory(session.cwd);
-		const owner = { ...session, getSessionFile: () => "test-session-file", sessionManager: manager, getAgentSession: () => live.handle };
+		const owner = {
+			...session,
+			getSessionFile: () => "test-session-file",
+			sessionManager: manager,
+			getAgentSession: () => live.handle,
+		};
 		manager.appendMessage(assistantMessage());
 		const store = new LocalApprovalStore();
 		store.attach(() => true);
@@ -555,8 +592,17 @@ describe("LocalApprovalStore isolation", () => {
 			const store = new LocalApprovalStore();
 			store.attach(() => true);
 			const dialog: OfferOptions = {};
-			store.form(dialog, { command: "echo allowed", timeout: testcase.proposed, pty: false }, owner, directContext("ask-1", 1, "ask", undefined, owner.sessionManager));
-			expect(dialog[localApprovalOption]).toMatchObject({ effectiveTimeout: testcase.effective, timeout: testcase.proposed, pty: false });
+			store.form(
+				dialog,
+				{ command: "echo allowed", timeout: testcase.proposed, pty: false },
+				owner,
+				directContext("ask-1", 1, "ask", undefined, owner.sessionManager),
+			);
+			expect(dialog[localApprovalOption]).toMatchObject({
+				effectiveTimeout: testcase.effective,
+				timeout: testcase.proposed,
+				pty: false,
+			});
 			store.discard();
 		}
 	});
@@ -599,7 +645,6 @@ describe("LocalApprovalStore isolation", () => {
 
 	it("attributes an extension-first answer, never the consumed local ticket", async () => {
 		const manager = SessionManager.inMemory(session.cwd);
-		let broker: ApprovalBroker;
 		const reporting = {
 			hasHandlers: (type: "tool_approval_requested" | "tool_approval_resolved") =>
 				type === "tool_approval_requested",
@@ -610,7 +655,7 @@ describe("LocalApprovalStore isolation", () => {
 			},
 			records: () => manager,
 		} satisfies ConstructorParameters<typeof ApprovalBroker>[0];
-		broker = new ApprovalBroker(reporting);
+		const broker = new ApprovalBroker(reporting);
 		const prompt = async () => ({ full: "Approve once", compact: "Approve once" });
 		const options = (id: string) => ({
 			subject: {
@@ -744,7 +789,11 @@ describe("LocalApprovalStore isolation", () => {
 		const manager = SessionManager.inMemory(root.path());
 		const mock = createMockModel({
 			responses: [
-				{ content: [{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html: FORM, preapprove: PROPOSAL } }] },
+				{
+					content: [
+						{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html: FORM, preapprove: PROPOSAL } },
+					],
+				},
 				{ content: [{ type: "toolCall", id: "bash-1", name: "bash", arguments: PROPOSAL }] },
 				{ content: ["done"], stopReason: "stop" },
 			],
@@ -754,7 +803,11 @@ describe("LocalApprovalStore isolation", () => {
 			agentDir: root.path(),
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage),
-			settings: Settings.isolated({ "tools.approvalMode": "always-ask", "compaction.enabled": false, "retry.enabled": false }),
+			settings: Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"compaction.enabled": false,
+				"retry.enabled": false,
+			}),
 			sessionManager: manager,
 			disableExtensionDiscovery: true,
 			skills: [],
@@ -803,11 +856,19 @@ describe("LocalApprovalStore isolation", () => {
 			await session.waitForIdle();
 			expect(formCount).toBe(1);
 			expect(approvalPrompts).toBe(0);
-			const requested = manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "tool_approval_requested");
+			const requested = manager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "tool_approval_requested");
 			expect(requested).toHaveLength(1);
-			const bash = session.agent.state.messages.find(message => message.role === "toolResult" && message.toolName === "bash");
+			const bash = session.agent.state.messages.find(
+				message => message.role === "toolResult" && message.toolName === "bash",
+			);
 			expect(bash?.role === "toolResult" && bash.content).toEqual([{ type: "text", text: "allowed\n" }]);
-			expect(session.agent.state.messages.filter(message => message.role === "toolResult").map(message => message.toolName)).toEqual(["ask", "bash"]);
+			expect(
+				session.agent.state.messages
+					.filter(message => message.role === "toolResult")
+					.map(message => message.toolName),
+			).toEqual(["ask", "bash"]);
 			expect(events.filter(event => event === "message_end:assistant")).toHaveLength(3);
 		} finally {
 			await session.dispose();

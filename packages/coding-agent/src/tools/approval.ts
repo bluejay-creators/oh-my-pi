@@ -1128,7 +1128,11 @@ export class ApprovalBroker {
 		await reportResolved(
 			approved,
 			outcome.by,
-			approved && outcome.by === "local" && options.preauthorized ? "preauthorized native Approve once" : undefined,
+			approved
+				? outcome.by === "local" && options.preauthorized
+					? "preauthorized native Approve once"
+					: undefined
+				: deniedBy,
 		);
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;

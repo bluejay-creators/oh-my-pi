@@ -22,7 +22,10 @@ interface ExecutionContext {
 export function grantLocalApprovalForeground(tool: LocalApprovalTargetTool, context: AgentToolContext): void {
 	(context as ExecutionContext)[localApprovalForeground] = { tool, used: false };
 }
-export function takeLocalApprovalForeground(tool: LocalApprovalTargetTool, context: AgentToolContext | undefined): boolean {
+export function takeLocalApprovalForeground(
+	tool: LocalApprovalTargetTool,
+	context: AgentToolContext | undefined,
+): boolean {
 	const grant = (context as ExecutionContext | undefined)?.[localApprovalForeground];
 	if (grant?.tool !== tool || grant.used) return false;
 	grant.used = true;
@@ -70,7 +73,9 @@ const UNSAFE_PREVIEW_CONTENT =
 	/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Cf}\p{Cs}\u034F\u115F-\u1160\u17B4-\u17B5\u180B-\u180F\u2028\u3164\uFFA0\uFFF8\uFFF9\uFFFB\uFE00-\uFE0F\uE000-\uF8FF\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
 export const LOCAL_APPROVAL_MAX_COMMAND_BYTES = 16_384;
 export function isDirectlyVisibleCommand(command: string): boolean {
-	return !UNSAFE_PREVIEW_CONTENT.test(command) && Buffer.byteLength(command, "utf8") <= LOCAL_APPROVAL_MAX_COMMAND_BYTES;
+	return (
+		!UNSAFE_PREVIEW_CONTENT.test(command) && Buffer.byteLength(command, "utf8") <= LOCAL_APPROVAL_MAX_COMMAND_BYTES
+	);
 }
 /** The exact Ask schema: only foreground command, timeout and pty are eligible. */
 export function frozenOperation(args: unknown, cwd: string): FrozenBashOperation | undefined {
@@ -204,11 +209,7 @@ export class LocalApprovalStore {
 		const effectiveTimeout = effectiveBashTimeout(operation.timeout, cfgToolsMaxTimeout.get(owner.settings));
 		const offer: LocalApprovalOffer = { ...operation, effectiveTimeout, approve: () => this.#approve(ticket, offer) };
 		this.#failedOffer = offer;
-		let listener: Parameters<typeof subscribe>[0];
-		const unsubscribe = subscribe.call(session, event => listener(event));
-		if (typeof unsubscribe !== "function") return;
-		this.#failedOffer = undefined;
-		listener = event => {
+		const listener: Parameters<typeof subscribe>[0] = event => {
 			if (event.type === "agent_start") {
 				this.#failedOffer = offer;
 				this.discard();
@@ -230,6 +231,9 @@ export class LocalApprovalStore {
 				this.discard();
 			}
 		};
+		const unsubscribe = subscribe.call(session, listener);
+		if (typeof unsubscribe !== "function") return;
+		this.#failedOffer = undefined;
 		if (this.#failedOffer === offer) {
 			unsubscribe();
 			return;
