@@ -1,3 +1,4 @@
+import { appApproveKeys } from "../../../src/config/keybindings/matchers";
 import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { HtmlFormResult } from "../../../src/tools/html-form/data";
@@ -15,10 +16,10 @@ const DB_FORM = `<form>
 
 const ONE_FIELD = `<form><label>Answer <input name="answer"></label></form>`;
 
-function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: DialogVim) {
+function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: DialogVim, options?: ConstructorParameters<typeof HtmlFormModel>[2]) {
 	const onSubmit = vi.fn<(result: HtmlFormResult) => void>();
 	const onCancel = vi.fn();
-	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit, onCancel, ...callbacks }, vim ? { vim } : {});
+	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit, onCancel, ...callbacks }, { ...(vim ? { vim } : {}), ...options });
 	/** Press keys by id (`enter`, `ctrl+v`), or type each character of a `"text"`. */
 	const press = (...keys: string[]): void => {
 		for (const key of keys) {
@@ -29,14 +30,14 @@ function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: 
 	return { model, press, onSubmit, onCancel };
 }
 
-function clipboardDialog(html = ONE_FIELD, callbacks: Partial<HtmlFormCallbacks> = {}) {
+function clipboardDialog(html = ONE_FIELD, callbacks: Partial<HtmlFormCallbacks> = {}, options?: ConstructorParameters<typeof HtmlFormModel>[2]) {
 	const reads: PromiseWithResolvers<boolean>[] = [];
 	const onPasteClipboard = vi.fn(() => {
 		const read = Promise.withResolvers<boolean>();
 		reads.push(read);
 		return read.promise;
 	});
-	const form = dialog(html, { onPasteClipboard, ...callbacks });
+	const form = dialog(html, { onPasteClipboard, ...callbacks }, undefined, options);
 	const settle = (text?: string) => {
 		if (text !== undefined) form.model.paste(text);
 		reads[0]!.resolve(text !== undefined);
@@ -85,6 +86,80 @@ describe("html form model", () => {
 			press("right", "shift+tab", ..."ada", "tab", "enter");
 			expect(onSubmit).toHaveBeenCalledWith({ data: { name: "ada" } });
 			expect(onAction).not.toHaveBeenCalled();
+		});
+
+		const approved = (strictKeys = false, timestamp = 0) => {
+			const approveOnce = vi.fn();
+			const onAction = vi.fn();
+			const onSubmit = vi.fn();
+			const model = new HtmlFormModel(parseHtmlForm(DB_FORM), { onSubmit, onCancel: vi.fn(), onAction }, {
+				actions: [{ id: "approve-once", label: "Approve once" }],
+				approveOnce,
+				strictKeys,
+				now: () => timestamp,
+			});
+			return { model, approveOnce, onAction, onSubmit, arm() { timestamp += 500; } };
+		};
+		it("Approve once submits after the shared 500 ms arm, once through keyboard or pointer", () => {
+			const keyboard = approved();
+			keyboard.model.key(keyEvent("tab"));
+			keyboard.model.key(keyEvent("right"));
+			keyboard.model.key(keyEvent("enter"));
+			expect(keyboard.approveOnce).not.toHaveBeenCalled();
+			keyboard.arm();
+			keyboard.model.key(keyEvent("enter"));
+			keyboard.model.key(keyEvent("enter"));
+			expect(keyboard.approveOnce).toHaveBeenCalledTimes(1);
+			expect(keyboard.onSubmit).toHaveBeenCalledWith({ data: { db: "sqlite" } });
+			expect(keyboard.onAction).not.toHaveBeenCalled();
+
+			const pointer = approved();
+			pointer.model.action("action:approve-once", "actions/action:approve-once");
+			expect(pointer.approveOnce).not.toHaveBeenCalled();
+			pointer.arm();
+			pointer.model.action("action:approve-once", "actions/action:approve-once");
+			pointer.model.action("action:approve-once", "actions/action:approve-once");
+			expect(pointer.approveOnce).toHaveBeenCalledTimes(1);
+			expect(pointer.onSubmit).toHaveBeenCalledWith({ data: { db: "sqlite" } });
+
+			for (const finish of ["submit", "timeout", "cancel"] as const) {
+				const unapproved = approved();
+				unapproved.arm();
+				unapproved.model[finish]();
+				expect(unapproved.approveOnce).not.toHaveBeenCalled();
+			}
+		});
+		it("respects strict approval keys while the ordinary Enter selection still works by default", () => {
+			const strict = approved(true);
+			strict.model.key(keyEvent(appApproveKeys()[0]!));
+			expect(strict.onSubmit).not.toHaveBeenCalled();
+			strict.arm();
+			strict.model.key(keyEvent("tab"));
+			strict.model.key(keyEvent("right"));
+			strict.model.key(keyEvent("enter"));
+			expect(strict.onSubmit).not.toHaveBeenCalled();
+			strict.model.key(keyEvent(appApproveKeys()[0]!));
+			expect(strict.approveOnce).toHaveBeenCalledTimes(1);
+			const ordinary = approved();
+			ordinary.arm();
+			ordinary.model.key(keyEvent("tab"));
+			ordinary.model.key(keyEvent("right"));
+			ordinary.model.key(keyEvent("enter"));
+			expect(ordinary.onSubmit).toHaveBeenCalledTimes(1);
+		});
+		it("waits for clipboard pastes only when approval can be granted", async () => {
+			let timestamp = 0;
+			const approveOnce = vi.fn();
+			const form = clipboardDialog(textarea, {}, { approveOnce, now: () => timestamp });
+			form.press("ctrl+v");
+			form.model.act("approve-once");
+			expect(approveOnce).not.toHaveBeenCalled();
+			expect(form.onSubmit).not.toHaveBeenCalled();
+			timestamp = 500;
+			form.model.act("approve-once");
+			await form.settle("completion");
+			expect(approveOnce).toHaveBeenCalledTimes(1);
+			expect(form.onSubmit).toHaveBeenCalledTimes(1);
 		});
 	});
 

@@ -7040,6 +7040,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setToolUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void {
 		this.#toolUiContextSetter(uiContext, hasUI);
+		this.session.extensionRunner?.approvalBroker.locals.attach(() => hasUI && this.shell.native() && !this.collabGuest && this.viewSession === this.session);
 	}
 
 	present(factory: () => JSXNode, options?: PresentOptions): TranscriptBlock {

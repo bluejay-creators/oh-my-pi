@@ -51,6 +51,7 @@ export type HtmlFormLook = {
 	readonly remaining?: number;
 	/** The terminal's cursor marks the caret (`showHardwareCursor`): editors draw none of their own. */
 	readonly terminalCursor?: boolean;
+	readonly approval?: { readonly command: string; readonly cwd: string; readonly timeout?: number; readonly pty?: boolean };
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -157,6 +158,12 @@ function clip(row: string, width: number): string {
 	// The ellipsis takes the cell it replaces: that cell's styles around it.
 	const cell = sliceCells(row, Math.max(0, width - 1), 1).text;
 	return `${head}${cell.replace(/(^|m)[^\x1b]+/, "$1…")}`;
+}
+
+/** Distinct host-owned warning; the command cannot write its own roles, controls or direction. */
+export function approvalTerminalText(operation: NonNullable<HtmlFormLook["approval"]>): string {
+	const timeout = operation.timeout === undefined ? "default (300 s)" : operation.timeout === 0 ? "0 (disabled)" : `${operation.timeout} s`;
+	return `HOST APPROVAL · one Bash only — Did you request it? No command has run.\n${operation.command}\ntimeout: ${timeout} · pty: ${operation.pty ?? false} · foreground: yes · cwd: ${operation.cwd}`;
 }
 
 /** Form spans in theme colour `base`, their inline emphasis kept. */
@@ -793,6 +800,12 @@ function buildColumn(
 		column.groupEnd = lines.length;
 		// The first group's head is the intro's too.
 		column.groupStart = group.index === 0 || before === 0 ? 0 : before + 1;
+	}
+	if (look.approval) {
+		part();
+		for (const [index, line] of approvalTerminalText(look.approval).split("\n").entries()) {
+			lines.push(...wrap(theme.fg(index === 0 ? "warning" : "mdCodeBlock", line), width));
+		}
 	}
 	lines.push("");
 	const errors = model.errorCount();

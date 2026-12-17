@@ -85,6 +85,7 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { localApprovalOwner, takeLocalApprovalForeground } from "./local-approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -118,7 +119,7 @@ import {
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { clampTimeout, effectiveBashTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgToolsMaxTimeout } from "./settings";
@@ -1023,6 +1024,8 @@ const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.co
  * Executes bash commands with optional timeout and working directory.
  */
 export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+	/** Host-owned identity used to bind a native ask proposal to this exact session's Bash tool. */
+	readonly [localApprovalOwner]: ToolSession;
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
@@ -1314,7 +1317,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 	readonly strict = true;
 
-	constructor(private readonly session: ToolSession) {}
+	constructor(private readonly session: ToolSession) {
+		this[localApprovalOwner] = session;
+	}
 
 	/**
 	 * URL filesystem for one embedded-shell run: this session's context, cancelled by the run's own
@@ -2178,6 +2183,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (cd.separator === ";") ran.cdSeparator = ";";
 		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
+		const localForeground = takeLocalApprovalForeground(this, ctx);
 		const name = blankToUndefined(rawName);
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		if (!name) validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
@@ -2370,12 +2376,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
-		// A positive `tools.maxTimeout` caps it like any other value (#21164).
 		const requestedTimeoutSec = rawTimeout ?? TOOL_TIMEOUTS.bash.default;
-		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
-		const timeoutSec = timeoutDisabled
-			? undefined
-			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
+		const timeoutSec = effectiveBashTimeout(rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
@@ -2394,10 +2396,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
-		// instead of failing every bash call until a slot frees up.
 		if (!pty && !bridgeTerminalAvailable && autoBgManager && !autoBgManager.atCapacity) {
+		// instead of failing every bash call until a slot frees up.
 			const foregroundWaitMs =
-				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
+				this.session.timedPromotion === false || localForeground ? undefined : resolveAutoBackgroundWaitMs(timeoutMs);
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();

@@ -47,6 +47,7 @@ import {
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
+import { LocalApprovalStore } from "./local-approval";
 import { expandTilde, resolveToCwd } from "./path-utils";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
@@ -1009,6 +1010,8 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
+	/** A prior local native form approved this exact foreground call once. */
+	preauthorized?: boolean;
 }
 
 export interface ApprovalOutcome {
@@ -1041,6 +1044,7 @@ interface OpenApproval {
 export class ApprovalBroker {
 	readonly #open = new Map<string, OpenApproval>();
 
+	readonly locals = new LocalApprovalStore();
 	constructor(private readonly reporting: ApprovalBrokerReporting) {}
 
 	/**
@@ -1121,7 +1125,11 @@ export class ApprovalBroker {
 		const deniedBy = !ui
 			? "no interactive UI available"
 			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
-		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		await reportResolved(
+			approved,
+			outcome.by,
+			approved && outcome.by === "local" && options.preauthorized ? "preauthorized native Approve once" : undefined,
+		);
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
 	}
@@ -1166,6 +1174,7 @@ export class ApprovalBroker {
 			// neither what the host shows nor which answers it accepts.
 			if (requestedHandlers) await this.reporting.emit(openEvent(subject, prompt, answerable, signal));
 			if (settled) return;
+			if (options.preauthorized) return finish({ answer: "once", by: "local" });
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.

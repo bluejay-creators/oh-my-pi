@@ -37,7 +37,9 @@ import { type DialogVim, UndoHistory, VimEditor } from "../../composer/vim-edito
 import { editLine, type LineState } from "../../overlays/settings/line-edit";
 import type { AskPill } from "../../overlays/panels/ask-dialog";
 import { type FormLayout, formLayout } from "./layout";
-import { listKeyId, matchesSelectCancel } from "../../../config/keybindings/matchers";
+import { appApproveKeys, listKeyId, matchesAnyKey, matchesSelectCancel } from "../../../config/keybindings/matchers";
+import { LOCAL_APPROVAL_ACTION } from "../../../tools/local-approval";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 
 /** The free-text answer row of a choice field. */
 export const OTHER_ROW = -1;
@@ -228,11 +230,20 @@ export class HtmlFormModel {
 	/** Clipboard pastes still reading, oldest first; a submit waits for them. */
 	readonly #pastes: PasteReservation[] = [];
 	#submitAfterPastes = false;
+	/** Approval waits for an in-flight paste just as ordinary Submit does. */
+	#approveAfterPastes = false;
 	/** Vim editors of the text boxes by {@link boxKey}; empty without Vim mode. */
 	readonly #vims = new Map<string, VimEditor>();
 	/** The note editor's undo, cleared as each note opens. */
 	#noteHistory: UndoHistory | undefined;
 
+	readonly #approveOnce?: () => void;
+	readonly #strictKeys: boolean;
+	readonly #now: () => number;
+	readonly #approveArmedAt: number;
+	#approveArmed(): boolean {
+		return this.#approveArmedAt <= this.#now();
+	}
 	constructor(
 		form: HtmlForm,
 		callbacks: HtmlFormCallbacks,
@@ -242,13 +253,15 @@ export class HtmlFormModel {
 			vim?: DialogVim;
 			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
-			/**
-			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
-			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
-			 */
+			/** Buttons beside Cancel and Submit; arrow keys pick one on the Submit row. */
 			actions?: readonly HtmlFormAction[];
+			/** Approves the host-owned operation while this action submits the form. */
+			approveOnce?(): void;
+			strictKeys?: boolean;
+			now?: () => number;
 		} = {},
 	) {
+		this.#approveOnce = options.approveOnce;
 		this.actions = options.actions ?? [];
 		this.form = form;
 		this.questions = fieldQuestions(form);
@@ -256,6 +269,9 @@ export class HtmlFormModel {
 		this.#native = options.native ?? (() => false);
 		this.#callbacks = callbacks;
 		this.focused = signal(options.focused ?? true);
+		this.#strictKeys = options.strictKeys === true;
+		this.#now = options.now ?? Date.now;
+		this.#approveArmedAt = this.#now() + APPROVE_ARM_MS;
 		this.answers.set(form.fields.map(emptyAnswer));
 		if (options.vim) {
 			const vim = options.vim;
@@ -780,9 +796,18 @@ export class HtmlFormModel {
 		if (this.#end()) this.#callbacks.onCancel();
 	}
 
-	/** End the form with one of its {@link actions}, whatever the fields hold. */
+	/** Approve once submits its answers; every other named action ends without a submit. */
 	act(id: string): void {
-		if (this.#end()) this.#callbacks.onAction?.(id);
+		if (this.#done) return;
+		if (id === LOCAL_APPROVAL_ACTION && this.#pastes.length > 0) {
+			this.#approveAfterPastes = true;
+			return;
+		}
+		if (id === LOCAL_APPROVAL_ACTION) {
+			if (!this.#approveArmed()) return;
+			this.#approveOnce?.();
+			if (this.#end()) this.#callbacks.onSubmit(this.result());
+		} else if (this.#end()) this.#callbacks.onAction?.(id);
 	}
 
 	timeout(): void {
@@ -891,6 +916,10 @@ export class HtmlFormModel {
 	 * handlers (#11213, #12217, #20771).
 	 */
 	key(key: KeyEvent): boolean {
+		if (this.#approveOnce && matchesAnyKey(key, appApproveKeys())) {
+			this.act(LOCAL_APPROVAL_ACTION);
+			return true;
+		}
 		const step = this.#vimRowStep(key);
 		const routed: KeyEvent = step ? { id: step, kind: key.kind, raw: key.raw } : key;
 		// A key release neither scrolls nor drops the scroll.
@@ -1011,6 +1040,7 @@ export class HtmlFormModel {
 			case "enter": {
 				const pressed = untrack(this.pressed);
 				if (pressed === CANCEL_ENTRY) this.cancel();
+				else if (pressed?.id === LOCAL_APPROVAL_ACTION && this.#strictKeys) return true;
 				else if (pressed) this.act(pressed.id);
 				else this.submit();
 				return true;
@@ -1292,8 +1322,14 @@ export class HtmlFormModel {
 		if (at !== -1) this.#pastes.splice(at, 1);
 		const delivered = pasted && !reservation.open;
 		reservation.open = false;
-		if (!delivered) this.#submitAfterPastes = false;
-		if (this.#pastes.length === 0 && this.#submitAfterPastes) {
+		if (!delivered) {
+			this.#submitAfterPastes = false;
+			this.#approveAfterPastes = false;
+		}
+		if (this.#pastes.length === 0 && this.#approveAfterPastes) {
+			this.#approveAfterPastes = false;
+			this.act(LOCAL_APPROVAL_ACTION);
+		} else if (this.#pastes.length === 0 && this.#submitAfterPastes) {
 			this.#submitAfterPastes = false;
 			this.submit();
 		}
