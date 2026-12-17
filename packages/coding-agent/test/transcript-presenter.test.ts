@@ -925,6 +925,43 @@ describe("extension transcript presenters", () => {
 		expectText(chat(), ["AFTER-ROW"], ["BEFORE-ROW"]);
 	});
 
+	describe("a `!` run queued mid-run moves into the transcript without a typed prompt", () => {
+		// Regression guard: only a submitted prompt moved queued runs into the transcript, so a pane
+		// driven by mailbox or extension wakes (nobody typing) kept the run pinned below the composer.
+		const pending = () => renderRows(() => term.frame.pendingShellRuns.nodes).join("\n");
+
+		async function queueRun(): Promise<void> {
+			stubShell();
+			await start();
+			await runBashMidRun("echo queued");
+			expect(pending()).toContain("echo queued");
+			expect(chat()).not.toContain("echo queued");
+		}
+
+		function expectMoved(): void {
+			expect(pending()).not.toContain("echo queued");
+			expectText(chat(), ["echo queued", "LIVE-OUT"]);
+		}
+
+		it("when the run ends", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+			expectMoved();
+		});
+
+		it("when the run pauses between loops", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_pause", messages: [], yielded: true, awaiting: false });
+			expectMoved();
+		});
+
+		it("before a wake's turn starts", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_start" });
+			expectMoved();
+		});
+	});
+
 	it("draws a `!` run in full while every block is expanded, live and resumed", async () => {
 		// Regression guard: Ctrl+O opening every block but a `!` run, which a presenter kept compact.
 		await installExtensions(
