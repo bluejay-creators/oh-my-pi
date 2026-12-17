@@ -359,6 +359,13 @@ export interface MCPOAuthConfig {
 	 * recorded registration; otherwise the flow registers a fresh client.
 	 */
 	cachedClient?: MCPOAuthCachedClient;
+	/**
+	 * Client to use when no {@link clientId} is configured and neither the
+	 * cached client nor a fresh registration yields one, for any reason: a
+	 * stored or configured client set aside only because no registration was
+	 * recorded for it. Using it keeps the client that worked before.
+	 */
+	fallbackClient?: { clientId: string; clientSecret?: string };
 	/** OAuth scopes (space-separated) */
 	scopes?: string;
 	/**
@@ -494,6 +501,11 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
 		if (!this.#resolvedClientId) {
 			await this.#resolveRegisteredClient(redirectUri);
+			const fallback = this.config.fallbackClient;
+			if (!this.#resolvedClientId && fallback) {
+				this.#resolvedClientId = fallback.clientId;
+				this.#registeredClientSecret = fallback.clientSecret;
+			}
 			// `unapproved_client` explicitly establishes that registration cannot
 			// produce the required client id. Other DCR failures stay on the
 			// clientless probe path because they may be transient or caused by

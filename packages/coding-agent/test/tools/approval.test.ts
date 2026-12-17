@@ -1020,10 +1020,42 @@ describe("bash approval parser false positives", () => {
 				'gh api "repos/$OWNER/$REPO/pulls"',
 				'gh api "repos/${OWNER}/${REPO}/pulls?state=open"',
 				'curl -s "https://api.github.com/repos/$REPO/issues"',
-				'curl -s "$URL"',
-				'git log --oneline "$BASE..HEAD"',
+				'git log --oneline "main..$BRANCH"',
 			]) {
 				expect(bashApproval(command, settingsOverrides)).toEqual(ALLOW);
+			}
+		});
+
+		it("never lets a parameter supply an option, a subcommand or a repository the rule did not name", () => {
+			// Rules shaped like the live set: a broad allow per command, the mutating form prompting.
+			const rules = {
+				"bash.patterns": [
+					{ match: "git -C * fetch *", approval: "allow" },
+					{ match: "git *", approval: "allow" },
+					{ match: "gh api *", approval: "allow" },
+					{ match: "curl -s *", approval: "allow" },
+					{ match: "tar *", approval: "allow" },
+				],
+			};
+			for (const command of [
+				// The value starts the word, so it can be any option (`-XDELETE`, `--output=FILE`).
+				'gh api "$X" repos/o/r',
+				'curl -s "$URL"',
+				'git log --oneline "$BASE..HEAD"',
+				// A dash before the parameter: a visible option whose value the line does not state.
+				'git -C /tmp/r fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'git fetch "--upload-pack=touch /tmp/pwn;:${NOPE}" origin',
+				'tar -cf x.tar "--checkpoint-action=exec=sh $HOME" .',
+				// The subcommand or the repository comes from a parameter.
+				'git "$SUB" origin main',
+				'git "pu${X}" origin main',
+				'git -C "$D" fetch "$R"',
+				'git -C "/tmp/$D" status',
+			]) {
+				expect({ command, policy: policyOf(bashApproval(command, rules)) }).not.toEqual({
+					command,
+					policy: "allow",
+				});
 			}
 		});
 
@@ -1126,7 +1158,8 @@ describe("bash approval parser false positives", () => {
 				],
 			};
 			expect(bashApproval("rm -rf $HOME/x", rules)).toMatchObject({ policy: "deny" });
-			expect(bashApproval('rm -f "$TMPDIR/x"', rules)).toEqual(ALLOW);
+			expect(bashApproval('rm -f "/tmp/$NAME"', rules)).toEqual(ALLOW);
+			expect(policyOf(bashApproval('rm -f "$TMPDIR/x"', rules))).not.toBe("allow");
 			expect(bashApproval("sudo rm $X", { "bash.patterns": [{ match: "sudo *", approval: "allow" }] })).toEqual(
 				CRITICAL,
 			);
@@ -1175,6 +1208,69 @@ describe("bash approval parser false positives", () => {
 	});
 });
 
+/* oxlint-enable no-template-curly-in-string */
+
+// A quoted word that also holds an expansion reaches the analyzer's segments raw (`"-rf${X}"`), so rules
+// anchored on a literal word start missed it in every mode, yolo included; the deployed matcher caught it.
+/* oxlint-disable no-template-curly-in-string -- shell parameter expansions, not JS templates */
+describe("literal restriction rules against quoted expansions", () => {
+	const policyOf = (decision: ReturnType<typeof bashApproval>) =>
+		typeof decision === "object" ? decision.policy : undefined;
+	const rules = patterns(
+		["rm -*r* /home/example/*", "prompt"],
+		["ghx run * -- api * -X*", "prompt"],
+		["curl * -o /etc/*", "deny"],
+		["ghx run * -- api *", "allow"],
+	);
+
+	it("prompts or denies when a quoted word holding an expansion matches the literal rule", () => {
+		for (const [command, decision] of [
+			['rm -rf "/home/example/x${NOPE}"', prompted("rm -*r* /home/example/*")],
+			['rm "-rf${NOPE}" /home/example/x', prompted("rm -*r* /home/example/*")],
+			['rm -rf "/home/example/x`true`"', prompted("rm -*r* /home/example/*")],
+			[
+				'ghx run personal -- api repos/o/r/git/refs/heads/main "-XDELETE${NOPE}"',
+				prompted("ghx run * -- api * -X*"),
+			],
+			['curl -s https://example.invalid -o "/etc/x$Y"', denied("curl * -o /etc/*")],
+			// A default, assigned or alternate value is a word the expansion can become.
+			['rm -rf "${NOPE:-/home/example/x}"', prompted("rm -*r* /home/example/*")],
+			["rm -rf ${NOPE=/home/example/x}", prompted("rm -*r* /home/example/*")],
+			['rm "${F:+-rf}" /home/example/x', prompted("rm -*r* /home/example/*")],
+		] as const) {
+			expect({ command, decision: bashApproval(command, rules) }).toEqual({ command, decision });
+			expect(resolveApproval(createBashTool(rules), { command }, "yolo").policy).toBe(decision.policy);
+		}
+	});
+
+	it("still reads quoted text that names a restricted command as data", () => {
+		for (const command of ['echo "rm -rf /home/example/x${NOPE}"', 'ghx run personal -- api "repos/$O/r"']) {
+			expect(policyOf(bashApproval(command, rules))).not.toBe("prompt");
+		}
+	});
+
+	it("keeps a here-document body data in a line that holds an expansion", () => {
+		const withEnvDeny = patterns(["env", "deny"], ["rm -*r* /home/example/*", "prompt"]);
+		for (const command of [
+			"cat > /tmp/n.md <<'EOF'\nsteps:\nenv\ncost $5\nEOF",
+			"cat <<EOF\nrm -rf /home/example/x\n$HOME\nEOF",
+			"cat > run.sh <<'EOF'\nenv\nexec tool \"$@\"\nEOF",
+		]) {
+			expect({ command, policy: policyOf(bashApproval(command, withEnvDeny)) }).toEqual({
+				command,
+				policy: undefined,
+			});
+			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
+		}
+		// A command substitution in an unquoted body runs, so it is still matched.
+		for (const command of [
+			"cat <<EOF\n$(rm -rf /home/example/x)\nEOF",
+			'cat <<EOF\n$(rm "-rf${N}" /home/example/x)\nEOF',
+		]) {
+			expect(bashApproval(command, withEnvDeny)).toEqual(prompted("rm -*r* /home/example/*"));
+		}
+	});
+});
 /* oxlint-enable no-template-curly-in-string */
 
 describe("resolveApprovalFromContext", () => {

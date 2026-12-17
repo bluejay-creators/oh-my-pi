@@ -496,6 +496,8 @@ export interface McpOAuthFlowRunOptions extends McpOAuthFlowPresentation {
 	clientSecret: string;
 	/** Stored dynamically registered client, reused only while its identity matches. */
 	cachedClient?: MCPOAuthCachedClient;
+	/** Client the flow keeps when registration yields none (see {@link MCPOAuthConfig.fallbackClient}). */
+	fallbackClient?: { clientId: string; clientSecret?: string };
 	scopes: string;
 	serverUrl?: string;
 	registrationUrl?: string;
@@ -586,6 +588,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 				clientId: resolvedClientId,
 				clientSecret: resolvedClientSecret,
 				cachedClient: opts.cachedClient,
+				fallbackClient: opts.fallbackClient,
 				scopes: opts.scopes || undefined,
 				prompt: opts.prompt,
 				redirectUri: opts.redirectUri,
@@ -822,14 +825,27 @@ export async function reauthorizeMcpServer(
 					registration: existingCredential.registration,
 				}
 			: undefined;
-	const notCachedClient = (clientId: string | undefined): string | undefined =>
-		clientId && clientId === cachedClient?.clientId ? undefined : clientId;
-	const configuredClientId = notCachedClient(runtimeBaseConfig.oauth?.clientId?.trim() || undefined);
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
-	const persistedClientId = notCachedClient(runtimeAuth?.clientId?.trim() || undefined);
 	// A legacy row (client id, no recorded registration) cannot prove its
 	// client still matches; when the server offers registration, register anew.
 	const legacyStoredClientId = storedClientId && !cachedClient && oauth.registrationUrl ? storedClientId : undefined;
+	// Reauth echoed a legacy row's client id into the file too, so the same id
+	// there is that echo, unless the file pairs it with a client secret, which
+	// a registered client never writes back: then it is the user's own client.
+	const legacyEchoClientId =
+		legacyStoredClientId && configuredClientSecret === undefined && runtimeAuth?.clientSecret === undefined
+			? legacyStoredClientId
+			: undefined;
+	const rawConfiguredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
+	const rawPersistedClientId = runtimeAuth?.clientId?.trim() || undefined;
+	const notCachedClient = (clientId: string | undefined, mayEchoLegacy: boolean): string | undefined =>
+		clientId && (clientId === cachedClient?.clientId || (mayEchoLegacy && clientId === legacyEchoClientId))
+			? undefined
+			: clientId;
+	// Reauth writes `oauth.clientId` only beside the same `auth.clientId`; an
+	// `oauth.clientId` without that pair is the user's own client, kept as is.
+	const configuredClientId = notCachedClient(rawConfiguredClientId, rawConfiguredClientId === rawPersistedClientId);
+	const persistedClientId = notCachedClient(rawPersistedClientId, true);
 	const reusableStoredClientId = cachedClient || legacyStoredClientId ? undefined : storedClientId;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
@@ -855,8 +871,19 @@ export async function reauthorizeMcpServer(
 	const hasConfiguredOnlySecret = configuredClientId === undefined && configuredClientSecret !== undefined;
 
 	if (!opts.silent) opts.onReauthorizing?.();
-	if (legacyStoredClientId && !flowClientId) {
-		opts.onProgress?.("Stored OAuth client has no recorded client identity; registering a fresh client.");
+	// Set aside only for want of a recorded registration: if registering
+	// yields no client, keep the one that worked before.
+	const fallbackClient =
+		legacyStoredClientId && !flowClientId
+			? { clientId: legacyStoredClientId, clientSecret: existingCredential?.clientSecret }
+			: undefined;
+	if (fallbackClient) {
+		const configured = runtimeBaseConfig.oauth?.clientId?.trim() === fallbackClient.clientId;
+		opts.onProgress?.(
+			configured
+				? `Configured oauth.clientId ${fallbackClient.clientId} has no recorded client identity; registering a fresh client, and keeping it if registration fails.`
+				: "Stored OAuth client has no recorded client identity; registering a fresh client, and keeping it if registration fails.",
+		);
 	}
 
 	const currentAuthResource = currentAuth?.resource ? expandEnvVarsDeep(currentAuth.resource) : undefined;
@@ -884,6 +911,7 @@ export async function reauthorizeMcpServer(
 		clientId: flowClientId,
 		clientSecret: flowClientSecret,
 		cachedClient: flowClientId ? undefined : cachedClient,
+		fallbackClient,
 		scopes,
 		callbackPort: found.config.oauth?.callbackPort,
 		callbackPath: found.config.oauth?.callbackPath,

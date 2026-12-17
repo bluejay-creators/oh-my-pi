@@ -461,8 +461,10 @@ describe("/mcp auth commands", () => {
 		/**
 		 * DCR authorization server: each registration mints a new client; `redirect`
 		 * is the loopback URI the next login binds, so a test can drift the identity.
+		 * With `rejectRegistration`, it turns away every registration as unapproved
+		 * (Figma's catalog-only DCR).
 		 */
-		function dcrServer(metadataUrl = AUTH_SERVER_METADATA) {
+		function dcrServer(metadataUrl = AUTH_SERVER_METADATA, rejectRegistration = false) {
 			const server = {
 				redirect: "http://127.0.0.1:3000/callback",
 				registrations: [] as Record<string, unknown>[],
@@ -474,6 +476,9 @@ describe("/mcp auth commands", () => {
 				[REGISTER_URL]: init => {
 					server.registrations.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
 					const n = server.registrations.length;
+					if (rejectRegistration) {
+						return Response.json({ error: "unapproved_client" }, { status: 403 });
+					}
 					return Response.json(
 						{ client_id: `dcr-client-${n}`, client_secret: `dcr-secret-${n}` },
 						{ status: 201 },
@@ -591,6 +596,125 @@ describe("/mcp auth commands", () => {
 			const shown = renderTranscript(ctx).join("\n");
 			expect(shown).toContain("no recorded client identity");
 			expect(shown).not.toContain("legacy-secret");
+		});
+
+		/** A pre-registration-record DCR row, as reauth stored it before identities were kept. */
+		async function storeLegacyClient(): Promise<void> {
+			await authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				...freshTokens("old-access"),
+				tokenUrl: TOKEN_URL,
+				clientId: "legacy-client",
+				clientSecret: "legacy-secret",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+		}
+
+		test("re-registers a legacy client whose id reauth echoed into the config file", async () => {
+			acceptConnect();
+			await writeEnvServer({
+				auth: {
+					type: "oauth",
+					credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL),
+					clientId: "legacy-client",
+				},
+				oauth: { clientId: "legacy-client" },
+			});
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA);
+
+			await reauth();
+			await reauth();
+
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["dcr-client-1", "dcr-client-1"]);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)?.registration?.endpoint).toBe(REGISTER_URL);
+			const saved = await savedServer();
+			expect(saved.auth?.clientId).toBe("dcr-client-1");
+			expect(saved.oauth?.clientId).toBe("dcr-client-1");
+		});
+
+		test.each([
+			["turns registration away", true],
+			["accepts registration", false],
+		] as const)("keeps a hand-configured client id on every reauth when the server %s", async (_, reject) => {
+			acceptConnect();
+			await writeEnvServer({ oauth: { clientId: "my-public-client" } });
+			const server = dcrServer(MCP_SERVER_METADATA, reject);
+
+			for (let round = 0; round < 3; round++) {
+				const { controller, ctx, showError } = createController();
+				await controller.handle("/mcp reauth envserver");
+				expect(showError).not.toHaveBeenCalled();
+				expect(renderTranscript(ctx).join("\n")).not.toContain("no recorded client identity");
+			}
+
+			expect(server.authorizeClientIds).toEqual(["my-public-client", "my-public-client", "my-public-client"]);
+			expect(server.registrations).toHaveLength(0);
+			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([null, null, null]);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ clientId: "my-public-client" });
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)?.registration).toBeUndefined();
+			expect(await savedServer()).toEqual({
+				type: "http",
+				url: RAW_SERVER_URL,
+				oauth: { clientId: "my-public-client" },
+			});
+		});
+
+		test("keeps a legacy client echoed into the config file when registration is turned away", async () => {
+			acceptConnect();
+			await writeEnvServer({
+				auth: {
+					type: "oauth",
+					credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL),
+					clientId: "legacy-client",
+				},
+				oauth: { clientId: "legacy-client" },
+			});
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA, true);
+
+			for (let round = 0; round < 2; round++) {
+				const { controller, ctx, showError } = createController();
+				await controller.handle("/mcp reauth envserver");
+				expect(showError).not.toHaveBeenCalled();
+				expect(renderTranscript(ctx).join("\n")).toContain(
+					"Configured oauth.clientId legacy-client has no recorded client identity",
+				);
+			}
+
+			expect(server.registrations).toHaveLength(2);
+			expect(server.authorizeClientIds).toEqual(["legacy-client", "legacy-client"]);
+			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([
+				"legacy-secret",
+				"legacy-secret",
+			]);
+			expect((await savedServer()).oauth?.clientId).toBe("legacy-client");
+		});
+
+		test("keeps a legacy stored client when registration is turned away", async () => {
+			acceptConnect();
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA, true);
+
+			await reauth();
+
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["legacy-client"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("legacy-secret");
+		});
+
+		test("keeps a configured client that the file pairs with its own secret", async () => {
+			acceptConnect();
+			await writeEnvServer({ oauth: { clientId: "legacy-client", clientSecret: "user-secret" } });
+			await storeLegacyClient();
+			const server = dcrServer(MCP_SERVER_METADATA);
+
+			await reauth();
+
+			expect(server.registrations).toHaveLength(0);
+			expect(server.authorizeClientIds).toEqual(["legacy-client"]);
+			expect(server.tokenRequests[0]?.get("client_secret")).toBe("user-secret");
 		});
 	});
 });
