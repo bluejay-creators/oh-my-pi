@@ -115,6 +115,14 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * recorded; such legacy rows are not proof that the cached client is fresh.
 	 */
 	registration?: MCPOAuthClientRegistration;
+	/**
+	 * Set on a row stored once registrations were recorded whose client did not
+	 * come from a registration (configured, stored, discovered, or kept when a
+	 * registration yielded none). Only a row with neither this nor
+	 * {@link registration} predates recorded registrations, so `/mcp reauth`
+	 * migrates each such legacy row once and never a client set up since.
+	 */
+	unregisteredClient?: true;
 }
 
 /**

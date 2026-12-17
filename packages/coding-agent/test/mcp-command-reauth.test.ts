@@ -661,7 +661,7 @@ describe("/mcp auth commands", () => {
 			});
 		});
 
-		test("keeps a legacy client echoed into the config file when registration is turned away", async () => {
+		test("migrates a legacy client echoed into the config file once, keeping it when registration is turned away", async () => {
 			acceptConnect();
 			await writeEnvServer({
 				auth: {
@@ -674,22 +674,47 @@ describe("/mcp auth commands", () => {
 			await storeLegacyClient();
 			const server = dcrServer(MCP_SERVER_METADATA, true);
 
-			for (let round = 0; round < 2; round++) {
+			for (let round = 0; round < 3; round++) {
 				const { controller, ctx, showError } = createController();
 				await controller.handle("/mcp reauth envserver");
 				expect(showError).not.toHaveBeenCalled();
-				expect(renderTranscript(ctx).join("\n")).toContain(
-					"Configured oauth.clientId legacy-client has no recorded client identity",
-				);
+				const note = "Configured oauth.clientId legacy-client has no recorded client identity";
+				if (round === 0) expect(renderTranscript(ctx).join("\n")).toContain(note);
+				else expect(renderTranscript(ctx).join("\n")).not.toContain(note);
 			}
 
-			expect(server.registrations).toHaveLength(2);
-			expect(server.authorizeClientIds).toEqual(["legacy-client", "legacy-client"]);
+			// One registration attempt for the row stored before registrations were recorded, then never again.
+			expect(server.registrations).toHaveLength(1);
+			expect(server.authorizeClientIds).toEqual(["legacy-client", "legacy-client", "legacy-client"]);
 			expect(server.tokenRequests.map(request => request.get("client_secret"))).toEqual([
 				"legacy-secret",
 				"legacy-secret",
+				"legacy-secret",
 			]);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({
+				clientId: "legacy-client",
+				unregisteredClient: true,
+			});
 			expect((await savedServer()).oauth?.clientId).toBe("legacy-client");
+		});
+
+		test("keeps a hand-configured client id that reauth has written beside it", async () => {
+			// The file holds the pair a persisted reauth writes, but the stored row is from this build.
+			acceptConnect();
+			await writeEnvServer({
+				auth: { type: "oauth", credentialId: oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL) },
+				oauth: { clientId: "my-public-client" },
+			});
+			const server = dcrServer(MCP_SERVER_METADATA);
+
+			for (let round = 0; round < 3; round++) await reauth();
+
+			expect(server.registrations).toHaveLength(0);
+			expect(server.authorizeClientIds).toEqual(["my-public-client", "my-public-client", "my-public-client"]);
+			const saved = await savedServer();
+			expect(saved.auth?.clientId).toBe("my-public-client");
+			expect(saved.oauth?.clientId).toBe("my-public-client");
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)?.unregisteredClient).toBe(true);
 		});
 
 		test("keeps a legacy stored client when registration is turned away", async () => {
