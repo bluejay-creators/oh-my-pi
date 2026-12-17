@@ -1244,6 +1244,28 @@ describe("literal restriction rules against quoted expansions", () => {
 			expect(policyOf(bashApproval(command, rules))).not.toBe("prompt");
 		}
 	});
+
+	it("keeps a here-document body data in a line that holds an expansion", () => {
+		const withEnvDeny = patterns(["env", "deny"], ["rm -*r* /home/example/*", "prompt"]);
+		for (const command of [
+			"cat > /tmp/n.md <<'EOF'\nsteps:\nenv\ncost $5\nEOF",
+			"cat <<EOF\nrm -rf /home/example/x\n$HOME\nEOF",
+			"cat > run.sh <<'EOF'\nenv\nexec tool \"$@\"\nEOF",
+		]) {
+			expect({ command, policy: policyOf(bashApproval(command, withEnvDeny)) }).toEqual({
+				command,
+				policy: undefined,
+			});
+			expect(resolveApproval(createBashTool(withEnvDeny), { command }, "yolo").policy).toBe("allow");
+		}
+		// A command substitution in an unquoted body runs, so it is still matched.
+		for (const command of [
+			"cat <<EOF\n$(rm -rf /home/example/x)\nEOF",
+			'cat <<EOF\n$(rm "-rf${N}" /home/example/x)\nEOF',
+		]) {
+			expect(bashApproval(command, withEnvDeny)).toEqual(prompted("rm -*r* /home/example/*"));
+		}
+	});
 });
 /* oxlint-enable no-template-curly-in-string */
 
