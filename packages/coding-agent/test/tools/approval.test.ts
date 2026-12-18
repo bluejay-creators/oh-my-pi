@@ -632,6 +632,7 @@ describe("bash.patterns executable matching", () => {
 	it("scopes quoted prose and finds the real invocation in the same compound line", () => {
 		const overrides = patterns(["gh pr merge*", "prompt"]);
 		expect(bashApproval('echo start; mytool send "please gh pr merge later"', overrides)).toBe("exec");
+		expect(bashApproval('echo start; gh pr merge 3', overrides)).toEqual(prompted("gh pr merge*"));
 		expect(bashApproval('echo start && mytool send "please gh pr merge later" && gh pr merge 3', overrides)).toEqual(
 			prompted("gh pr merge*"),
 		);
