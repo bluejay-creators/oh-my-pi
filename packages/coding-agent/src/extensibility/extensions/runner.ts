@@ -680,6 +680,7 @@ export class ExtensionRunner {
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
+	#ownMcpLease: ExtensionContextActions["ownMcpLease"];
 	#isIdleFn: () => boolean = () => true;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
@@ -1087,6 +1088,7 @@ export class ExtensionRunner {
 			this.modelRegistry.unregisterProvider(name);
 		};
 
+		this.#ownMcpLease = contextActions.ownMcpLease;
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#isIdleFn = contextActions.isIdle;
@@ -2198,6 +2200,7 @@ export class ExtensionRunner {
 		const agentAccess = this.#asyncJobs?.agents;
 		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
 		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
+		const mcp = { ownLease: async (server: string) => (await this.#ownMcpLease?.(server)) ?? undefined };
 		const jobHost = jobManager && {
 			manager: jobManager,
 			ownerId: this.agent.id,
@@ -2205,6 +2208,7 @@ export class ExtensionRunner {
 			sessionManager: this.sessionManager,
 		};
 		return {
+			mcp,
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),

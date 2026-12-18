@@ -9,6 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { McpOwnedLease } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -27,6 +28,16 @@ const IDLE_MS = 300;
 
 const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
+
+function extensionOwns(result: McpOwnedLease | undefined, previous?: McpOwnedLease): boolean {
+	return Boolean(
+		result &&
+		result.tunnelBound === true &&
+		result.exclusive === true &&
+		result.childPid > 0 &&
+		(!previous || result.custodyRevision !== previous.custodyRevision),
+	);
+}
 
 interface LogLine {
 	pid: number;
@@ -110,6 +121,128 @@ describe("MCP through the in-process host", () => {
 		for (const line of lines) pids.add(line.pid);
 		return lines;
 	}
+
+	it("issues stable exclusive proof, revokes it while shared, and changes custody on reattach", async () => {
+		const first = await connected({ [MODERN]: modernConfig() });
+		const firstPid = await runningPid(first, MODERN);
+		const owned = first.ownLease(MODERN, "session-a");
+		expect(owned).toEqual({
+			hostSessionId: "session-a",
+			serverName: MODERN,
+			leaseId: expect.any(String),
+			childPid: firstPid,
+			tunnelBound: true,
+			exclusive: true,
+			custodyRevision: expect.any(Number),
+		});
+		if (!owned) throw new Error("sole stdio attachment has no ownership proof");
+		expect(extensionOwns(owned)).toBe(true);
+		const repeated = first.ownLease(MODERN, "session-a");
+		expect(repeated).toEqual(owned);
+		expect(extensionOwns(repeated, owned)).toBe(false);
+		const sessionChanged = first.ownLease(MODERN, "session-b");
+		expect(sessionChanged?.leaseId).toBe(owned.leaseId);
+		expect(sessionChanged?.custodyRevision).toBeGreaterThan(owned.custodyRevision);
+		if (!sessionChanged) throw new Error("session change lost ownership proof");
+		expect(extensionOwns(sessionChanged, owned)).toBe(true);
+
+		const second = await connected({ [MODERN]: modernConfig() });
+		await waitFor(() => first.getServerRuntime(MODERN)?.links === 2, "second link counted");
+		expect(first.ownLease(MODERN, "session-b")).toBeUndefined();
+		expect(second.ownLease(MODERN, "session-b")).toBeUndefined();
+		expect(extensionOwns(first.ownLease(MODERN, "session-b"))).toBe(false);
+		await second.disconnectAll();
+		await waitFor(() => first.getServerRuntime(MODERN)?.links === 1, "sole link restored");
+		const exclusiveAgain = first.ownLease(MODERN, "session-b");
+		expect(exclusiveAgain?.leaseId).toBe(owned.leaseId);
+		expect(exclusiveAgain).toEqual(sessionChanged);
+
+		first.updateServerConfig(MODERN, {
+			...modernConfig(),
+			env: { [LOG_ENV]: logFile, MODERN_MCP_REATTACH: "2" },
+		});
+		expect(await first.reconnectServer(MODERN)).not.toBeNull();
+		const reattached = first.ownLease(MODERN, "session-b");
+		expect(reattached?.leaseId).not.toBe(owned.leaseId);
+		expect(reattached?.custodyRevision).toBeGreaterThan(sessionChanged.custodyRevision);
+		if (!reattached) throw new Error("re-attachment lost ownership proof");
+		expect(extensionOwns(reattached, sessionChanged)).toBe(true);
+		await first.disconnectAll();
+		expect(first.ownLease(MODERN, "session-b")).toBeUndefined();
+	});
+
+	it("refuses unknown servers and connected HTTP/SSE transports", async () => {
+		const remoteManagers: MCPManager[] = [];
+		let send: ((message: unknown) => void) | undefined;
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			idleTimeout: 0,
+			fetch: async request => {
+				if (request.method === "GET") {
+					if (new URL(request.url).pathname === "/mcp") return new Response(null, { status: 405 });
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								const encoder = new TextEncoder();
+								send = message => controller.enqueue(encoder.encode(`data: ${JSON.stringify(message)}\n\n`));
+								controller.enqueue(encoder.encode("event: endpoint\ndata: /mcp/messages\n\n"));
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					);
+				}
+				const body = await request.text();
+				const message = (body ? JSON.parse(body) : {}) as { id?: string; method?: string };
+
+				if (message.method === "initialize" && send) {
+					send({
+						jsonrpc: "2.0",
+						id: message.id,
+						result: {
+							protocolVersion: "2024-11-05",
+							capabilities: { tools: {} },
+							serverInfo: { name: "sse-fixture", version: "1.0.0" },
+						},
+					});
+					return new Response(null, { status: 202 });
+				}
+				if (message.id === undefined) return new Response(null, { status: 202 });
+				if (request.method === "POST" && new URL(request.url).pathname === "/mcp/messages") {
+					send?.({ jsonrpc: "2.0", id: message.id, result: { tools: [] } });
+					return new Response(null, { status: 202 });
+				}
+				const result =
+					message.method === "server/discover"
+						? { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } }
+						: { resultType: "complete", tools: [] };
+				return Response.json({ jsonrpc: "2.0", id: message.id, result });
+			},
+		});
+		try {
+			const manager = new MCPManager(cwd);
+			remoteManagers.push(manager);
+			const failed: string[] = [];
+			manager.addConnectionStatusListener(event => {
+				if (event.type === "failed") failed.push(`${event.serverName}: ${event.error}`);
+			});
+			await manager.connectServers(
+				{
+					http: { type: "http", url: `http://127.0.0.1:${server.port}/mcp` },
+					sse: { type: "sse", url: `http://127.0.0.1:${server.port}/mcp/sse` },
+				},
+				{},
+			);
+			expect((await manager.waitForStartup(0)).connected.sort(), failed.join("\n")).toEqual(["http", "sse"]);
+			expect(manager.ownLease("missing", "session-a")).toBeUndefined();
+			expect(manager.ownLease("http", "session-a")).toBeUndefined();
+			expect(manager.ownLease("sse", "session-a")).toBeUndefined();
+		} finally {
+			await Promise.all(remoteManagers.map(manager => manager.disconnectAll()));
+			await disposeLocalMcpHost();
+			await server.stop(true);
+		}
+	});
 
 	it(
 		"two managers on one modern stdio config share a single server process, the second connecting from the catalog store",
