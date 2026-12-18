@@ -1029,7 +1029,10 @@ export async function presentApproval(
 		...(timeout ? { timeout: timeout.timeout, onTimeout: timeout.onTimeout } : {}),
 	};
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }));
+	return approvalAnswerForChoice(
+		prompt,
+		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
+	);
 }
 
 /**
@@ -1096,7 +1099,10 @@ export interface ApprovalBrokerReporting {
  * The broker has already recorded the denial and (when enabled) emitted `tool_approval_timed_out`
  * before this rejects, so a caller's catch reports the same timeout to the tool result. */
 export class ToolApprovalTimeoutError extends Error {
-	constructor(readonly approvalId: string, readonly details: string) {
+	constructor(
+		readonly approvalId: string,
+		readonly details: string,
+	) {
 		super(`Tool approval timed out (tools.approvalTimeout).\n${details}`);
 		this.name = "ToolApprovalTimeoutError";
 	}
@@ -1212,11 +1218,7 @@ export class ApprovalBroker {
 	}
 
 	/** Emit `tool_approval_timed_out` for an expired request when an escalation handler is listening and settings allow. */
-	async #reportTimedOut(
-		subject: ApprovalRequestSubject,
-		announced: boolean,
-		previewText?: string,
-	): Promise<void> {
+	async #reportTimedOut(subject: ApprovalRequestSubject, announced: boolean, previewText?: string): Promise<void> {
 		if (!announced) return;
 		if (this.reporting.approvalTimeoutEscalate?.() === false) return;
 		if (!this.reporting.hasHandlers("tool_approval_timed_out")) return;
