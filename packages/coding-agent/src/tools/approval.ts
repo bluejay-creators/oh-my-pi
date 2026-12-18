@@ -48,21 +48,57 @@ import {
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
-import { expandTilde, resolveToCwd } from "./path-utils";
+import { expandTilde, resolveShellDirectory, resolveToCwd } from "./path-utils";
+import { extractLeadingCdTarget } from "./shell-tokenize";
+import { InternalUrlRouter } from "../internal-urls";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 
-/** Host-only exact approved Bash execution parameters, never inferred from a prompt. */
-export function bashApprovalArgs(args: unknown): { command: string; cwd: string } | undefined {
-	if (!isRecord(args) || typeof args.command !== "string" || typeof args.cwd !== "string" || !args.cwd) return undefined;
-	return { command: args.command, cwd: args.cwd };
+export interface BashApprovalArgs {
+	command: string;
+	/** Starting directory supplied to the shell, never an ignored model-supplied argument. */
+	cwd: string;
+	[field: string]: unknown;
 }
 
-/** Attest the exact approved Bash argv, not a lesson to infer from its presentation. */
+/** Attest the real Bash starting directory without inventing Bash semantics in the extension wrapper. */
+export function resolveBashApprovalCwd(command: string, sessionCwd: string): string | undefined {
+	if (typeof sessionCwd !== "string" || !sessionCwd) return undefined;
+	const cd = extractLeadingCdTarget(command);
+	if (!cd) return sessionCwd;
+	const router = InternalUrlRouter.instance();
+	if (router.canHandle(cd.path)) return router.normalize(cd.path);
+	try {
+		return resolveShellDirectory(cd.path, sessionCwd);
+	} catch {
+		// The executor applies the same guard before the command can run. Nothing
+		// execution-affecting may be shown as approved when resolution fails.
+		return undefined;
+	}
+}
+
+/** Host-only exact approved Bash execution parameters, never inferred from a prompt. */
+export function bashApprovalArgs(args: unknown, sessionCwd: string): BashApprovalArgs | undefined {
+	if (!isRecord(args) || typeof args.command !== "string" || !args.command) return undefined;
+	const cwd = resolveBashApprovalCwd(args.command, sessionCwd);
+	if (!cwd) return undefined;
+	return { ...args, command: args.command, cwd };
+}
+
+/** Attest all execution fields with deterministic, collision-resistant sorting. */
 export function bashApprovalArgsDigest(args: unknown): string | undefined {
 	if (!isRecord(args) || typeof args.command !== "string") return undefined;
-	const cwd = typeof args.cwd === "string" ? args.cwd : "";
-	return createHash("sha256").update(JSON.stringify({ command: args.command, cwd })).digest("hex");
+	const canonical = (value: unknown): string => {
+		if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+		if (isRecord(value)) {
+			return `{${Object.keys(value)
+				.sort()
+				.map(key => `${JSON.stringify(key)}:${canonical(value[key])}`)
+				.join(",")}}`;
+		}
+		return JSON.stringify(value);
+	};
+	return createHash("sha256").update(canonical(args)).digest("hex");
 }
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";

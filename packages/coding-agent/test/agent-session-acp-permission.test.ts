@@ -26,7 +26,7 @@ import type {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ApprovalBroker, bashApprovalArgsDigest } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -382,7 +382,9 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 });
 
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
-	const events: Array<Omit<ToolApprovalRequestedEvent, "signal"> | { type: "tool_approval_resolved"; approved: boolean }> = [];
+	const events: Array<
+		Record<string, unknown> & { type: ToolApprovalRequestedEvent["type"] | "tool_approval_resolved" }
+	> = [];
 	const requestedHeld = Promise.withResolvers<void>();
 	const runner = {
 		consumeToolCallEmitted: () => false,

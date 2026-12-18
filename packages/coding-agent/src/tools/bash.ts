@@ -84,7 +84,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { type BashApprovalArgs, bashApprovalArgs, canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -1036,6 +1036,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	servesToolCommandLine(command: string): boolean {
 		return isLiteralToolCommandLine(this.session, command);
 	}
+
+	/** The args and starting directory this tool passes to its shell or terminal backend. */
+	readonly approvalExecutionArgs = (args: unknown): BashApprovalArgs | undefined =>
+		bashApprovalArgs(args, this.session.cwd);
 
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;

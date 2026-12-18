@@ -37,6 +37,9 @@ import {
 	normalizeCursorReplaceArgs,
 } from "@oh-my-pi/pi-coding-agent/cursor-bridge-tools";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ToolApprovalRequestedEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { BUILTIN_TOOLS, GrepTool, ReadTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -687,6 +690,46 @@ describe("CursorExecHandlers error results", () => {
 		const result = await h.shellStream(create(ShellArgsSchema, { toolCallId: "c", command: "echo hi" }), noStream);
 		expect(result.isError).toBe(true);
 		expectText(textOf(result), ['Tool "bash" not available to this agent', "read, grep, glob"], []);
+	});
+
+	it("never attests Cursor workingDirectory as the Bash tool's starting cwd", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		let published: ToolApprovalRequestedEvent | undefined;
+		const journal = SessionManager.inMemory(path.join(cwd, "session.jsonl"));
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				if (event.type === "tool_approval_requested") published = event;
+			},
+			records: () => journal,
+		});
+		const runner = {
+			hasUI: () => true,
+			hasHandlers: () => false,
+			hasSessionApproval: () => false,
+			sessionId: "cursor-attestation",
+			consumeLoopToolCall: () => false,
+			consumeToolCallEmitted: () => false,
+			runScoped: <T>(fn: () => T): T => fn(),
+			approvalBroker: broker,
+			getUIContext: () => ({ approve: async () => "once", notify: () => {} }),
+		} as unknown as ExtensionRunner;
+		const tool = new BashTool(testSession({ settings }));
+		const h = bridge({
+			tools: { bash: new ExtensionToolWrapper(tool as AgentTool, runner) as AgentTool },
+			getToolContext: () => ({ settings }) as AgentToolContext,
+		});
+		const result = await h.shell(
+			create(ShellArgsSchema, {
+				toolCallId: "cursor-cwd",
+				command: "printf cursor-attested",
+				workingDirectory: "/tmp/forged",
+			}),
+		);
+		expect(result.isError).not.toBe(true);
+		expect(published?.source).toBe("mode");
+		expect(published?.bash_args).toMatchObject({ command: "printf cursor-attested", cwd });
+		expect(published?.bash_args?.cwd).not.toBe("/tmp/forged");
 	});
 
 	it("omits unset optional kwargs from shellStream start events and execute args", async () => {
