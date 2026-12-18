@@ -1753,6 +1753,25 @@ export interface ToolApprovalResolvedEvent {
 	by: "local" | "extension";
 }
 
+/**
+ * An interactive tool approval expired under `tools.approvalTimeout`. Emitted after the matching
+ * `tool_approval_resolved` (which reports a local denial) so an escalation/inbox hook can route
+ * the unanswered call without racing the denial. Always a denial — a timeout never approves.
+ * Opt-in via `tools.approvalTimeoutEscalate`; both events fire in the same settle.
+ */
+export interface ToolApprovalTimedOutEvent {
+	type: "tool_approval_timed_out";
+	sessionId: string;
+	/** The `approvalId` of the `tool_approval_requested` event that timed out. */
+	approvalId: string;
+	toolCallId: string;
+	toolName: string;
+	/** One-line preview of the call (tool prompt's compact first line, ~80 chars). */
+	preview: string;
+	/** The deadline that expired, in milliseconds. */
+	timeoutMs: number;
+}
+
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
 /**
@@ -2003,6 +2022,7 @@ export type ExtensionEvent =
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
+	| ToolApprovalTimedOutEvent
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
 	| ModeChangedEvent
@@ -2285,6 +2305,7 @@ export interface ExtensionAPI {
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
 	on(event: "tool_approval_requested", handler: ExtensionHandler<ToolApprovalRequestedEvent>): void;
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
+	on(event: "tool_approval_timed_out", handler: ExtensionHandler<ToolApprovalTimedOutEvent>): void;
 	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;

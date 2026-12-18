@@ -143,6 +143,11 @@ import {
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
+import {
+	cfgToolsApprovalTimeout,
+	cfgToolsApprovalTimeoutEscalate,
+	cfgToolsApprovalTimeoutRouteToInbox,
+} from "../../tools/settings";
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -657,6 +662,20 @@ export class ExtensionRunner {
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
+		approvalTimeoutSeconds: () => {
+			const settings = this.settings;
+			if (!settings) return 0;
+			return cfgToolsApprovalTimeout.get(settings) ?? 0;
+		},
+		approvalTimeoutEscalate: () => {
+			const settings = this.settings;
+			if (!settings) return true;
+			// Deprecated alias wins when explicitly set, so a local-fork config with
+			// `approvalTimeoutRouteToInbox: false` keeps silencing the escalation event.
+			const legacy = cfgToolsApprovalTimeoutRouteToInbox.get(settings);
+			if (legacy !== undefined) return legacy;
+			return cfgToolsApprovalTimeoutEscalate.get(settings) ?? true;
+		},
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();

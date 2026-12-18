@@ -214,6 +214,19 @@ For `bash`, ACP resolves `bash.patterns`, critical-command overrides, per-tool p
 
 For `delete`, `move`, and `edit` patches containing deletion or rename operations, the additional editor-side gate remains operation-category scoped. Ordinary file-content edits do not use that extra gate. Generic approval prompts use form elicitation when the client advertises `elicitation.form`. A rejected, cancelled, or unsupported prompt rejects or cancels the tool call.
 
+## Unanswered approvals
+
+An interactive tool approval that no one answers (an `Allow tool: bash` card left open, an `Allow tool: write` dialog the user never picks) waits indefinitely by default. Settings bound that wait:
+
+- `tools.approvalTimeout` (number, seconds, default `0`): the deadline. `0` or unset keeps the legacy wait-forever behavior. Values above `0` arm a timer per request the moment the dialog opens.
+- `tools.approvalTimeoutEscalate` (boolean, default `true`): whether to emit the dedicated `tool_approval_timed_out` event for escalation/inbox hooks. The denial itself (`tool_approval_resolved`) always fires; this only gates the optional escalation signal. The deprecated alias `tools.approvalTimeoutRouteToInbox` from the original local fork is still honored when set and wins over the canonical key.
+
+When the deadline fires the broker records a **denial**, not an approval — a timeout NEVER approves. The denial is reported through the session journal and the `tool_approval_resolved` event with `by: "local"` and a `Tool approval timed out (tools.approvalTimeout)` reason, and (when escalation is enabled) a `tool_approval_timed_out` event with `{approvalId, sessionId, toolCallId, toolName, preview, timeoutMs}` follows in the same settle. An extension or other escalation hook listening on `tool_approval_timed_out` (for example a fast-escalation mailer) can forward the unanswered call to a human inbox or paging channel without racing the denial.
+
+The approval card shows a live countdown (`Allow tool: bash (59s)`) and a keypress racing the timer resolves exactly once — whichever settles first wins, and the later one is a no-op. Abort (Esc, session switch) wins over a pending timer and rejects as `Aborted`, never as a timeout.
+
+A timeout rejects the tool call with `ToolApprovalTimeoutError`; the wrapper reports it as a denied tool result, so the model sees a denial that explicitly says the deadline (not user intent) was the reason.
+
 ## Subagents
 
 Subagents run headless with `tools.approvalMode: yolo` so ordinary tier-based prompts do not stall them. The parent `task` approval is the authorization boundary. Per-tool policies still use the normal resolver: user `deny` remains absolute, and any call that resolves to `prompt` rejects because a headless subagent cannot satisfy it.
