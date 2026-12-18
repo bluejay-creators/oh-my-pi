@@ -287,3 +287,71 @@ describe("pre-approval refusal gate", () => {
 		expect(select).not.toHaveBeenCalled();
 	});
 });
+
+describe("intent bypass (allowIntent)", () => {
+	const rule: BashInterceptorRule = {
+		pattern: "^\\s*cat\\s+",
+		tool: "read",
+		message: "Use read instead.",
+		allowIntent: true,
+	};
+	const strictRule: BashInterceptorRule = {
+		pattern: "^\\s*cat\\s+",
+		tool: "read",
+		message: "Use read instead.",
+	};
+	const tools = ["read"];
+
+	it("intercepts without an intent marker", () => {
+		expect(checkBashInterception("cat package.json", tools, [rule]).block).toBe(true);
+	});
+
+	it("bypasses a leading INTENT=\"...\" assignment", () => {
+		expect(checkBashInterception('INTENT="read whole file once" cat package.json', tools, [rule]).block).toBe(false);
+	});
+
+	it("bypasses a trailing `# intent: ...` comment", () => {
+		expect(checkBashInterception("cat package.json # intent: need raw bytes", tools, [rule]).block).toBe(false);
+	});
+
+	it("does not bypass on an empty leading INTENT assignment", () => {
+		expect(checkBashInterception('INTENT="" cat package.json', tools, [rule]).block).toBe(true);
+		expect(checkBashInterception('INTENT="   " cat package.json', tools, [rule]).block).toBe(true);
+	});
+
+	it("does not bypass on an empty trailing intent comment", () => {
+		expect(checkBashInterception("cat package.json # intent:", tools, [rule]).block).toBe(true);
+		expect(checkBashInterception("cat package.json # intent:  ", tools, [rule]).block).toBe(true);
+	});
+
+	it("does not bypass a rule without allowIntent even with intent markers", () => {
+		expect(checkBashInterception('INTENT="nope" cat package.json', tools, [strictRule]).block).toBe(true);
+		expect(checkBashInterception("cat package.json # intent: nope", tools, [strictRule]).block).toBe(true);
+	});
+
+	it("leaves other candidates and stripping unchanged when allowIntent is absent", () => {
+		// Compound command: later segment still matches without any marker.
+		expect(checkBashInterception("echo ok && cat package.json", tools, [strictRule]).block).toBe(true);
+		// Stripped ENV prefix candidate matches without markers.
+		expect(checkBashInterception("FOO=bar cat package.json", tools, [strictRule]).block).toBe(true);
+	});
+
+	it("bypasses only the opted-in rule; other rules still apply", () => {
+		const both: BashInterceptorRule[] = [rule, strictRule];
+		// Strict rule still fires on the env-stripped candidate `cat package.json`.
+		expect(checkBashInterception('INTENT="why" cat package.json', tools, both).block).toBe(true);
+		// With both markers present, only the opted-in rule is skipped (it is the sole rule here).
+		expect(checkBashInterception('INTENT="why" cat package.json # intent: why', tools, [rule]).block).toBe(false);
+	});
+
+	it("routes a bypassed command through to approval (no interceptor denial)", () => {
+		// The bypass skips only the redirect. With `block: false`, the standard
+		// approval pipeline (tools.approvalMode, bash.patterns, …) still runs, so an
+		// always-ask session would still prompt. Assert directly that the
+		// interceptor itself does not deny.
+		const result = checkBashInterception('INTENT="legit" cat package.json', tools, [rule]);
+		expect(result.block).toBe(false);
+		expect(result.message).toBeUndefined();
+		expect(result.suggestedTool).toBeUndefined();
+	});
+});
