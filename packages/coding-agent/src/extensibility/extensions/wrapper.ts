@@ -569,7 +569,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 							approvalMode,
-							source: resolved.source ?? "mode",
+							...(resolved.source ? { source: resolved.source } : {}),
 							...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
 							safetyChecks,
 							...(approvedBashArgsDigest ? { bash_args_sha256: approvedBashArgsDigest } : {}),

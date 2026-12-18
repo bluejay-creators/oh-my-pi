@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import * as approvals from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -46,6 +47,38 @@ const openDialogs: Array<PromiseWithResolvers<ClientBridgePermissionOutcome>> = 
 const OLD = "/tmp/old.ts";
 const NEW = "/tmp/new.ts";
 const GONE = "/tmp/gone.ts";
+
+it("omits an unknown approval source instead of claiming a mode prompt", async () => {
+	let captured: ToolApprovalRequestedEvent | undefined;
+	const broker = new ApprovalBroker({
+		hasHandlers: () => true,
+		emit: async event => { if (event.type === "tool_approval_requested") captured = event; },
+		records: () => SessionManager.inMemory(),
+	});
+	const runner = {
+		consumeLoopToolCall: () => false, consumeToolCallEmitted: () => false, runScoped<T>(fn: () => T): T { return fn(); },
+		hasHandlers: () => false, hasUI: () => true, hasSessionApproval: () => false, sessionId: "source-test",
+		approvalBroker: broker,
+		getUIContext: () => ({ approve: async (_prompt: unknown, options?: { signal?: AbortSignal }) => {
+			const pending = Promise.withResolvers<"deny">();
+			options?.signal?.addEventListener("abort", () => pending.resolve("deny"), { once: true });
+			return pending.promise;
+		}, notify: () => {} }),
+	} as unknown as ExtensionRunner;
+	const tool = makeFakeTool("source-test-tool");
+	tool.approval = () => ({ policy: "prompt", tier: "exec", override: true });
+	const resolver = spyOn(approvals, "resolveApproval").mockReturnValue({ policy: "prompt", tier: "exec", override: false });
+	try {
+		const execution = new ExtensionToolWrapper(tool, runner).execute("source-test-call", {});
+		for (let count = 0; !captured && count < 100; count++) await Promise.resolve();
+		expect(captured && Object.hasOwn(captured, "source")).toBe(false);
+		expect(captured?.answerable).toBe(true);
+		expect(broker.resolve(captured?.approvalId ?? "", "deny")).toBe(true);
+		await expect(execution).rejects.toThrow(/denied/);
+	} finally {
+		resolver.mockRestore();
+	}
+});
 
 type Decision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 const selected = (kind: Decision): ClientBridgePermissionOutcome => ({ outcome: "selected", optionId: kind, kind });

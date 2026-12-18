@@ -66,6 +66,9 @@ export function resolveBashApprovalCwd(command: string, sessionCwd: string): str
 	if (typeof sessionCwd !== "string" || !sessionCwd) return undefined;
 	const cd = extractLeadingCdTarget(command);
 	if (!cd) return sessionCwd;
+	// `;` hoisting depends on an asynchronous directory stat in the executor.
+	// Attest nothing rather than displaying a directory that can change before execution.
+	if (cd.separator === ";") return undefined;
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(cd.path)) return router.normalize(cd.path);
 	try {
