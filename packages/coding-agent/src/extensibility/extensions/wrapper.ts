@@ -32,6 +32,7 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
+import { directlyScheduled } from "../../tools/local-approval";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
@@ -263,6 +264,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
+		// Directly scheduled work advances the one-use ask-to-Bash transition before its execution gates run.
+		context?.approvalBroker?.locals.hold(context);
+		this.runner.approvalBroker?.locals.hold(context);
 		const secrets = context?.toolSecrets;
 		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
 		try {
@@ -521,6 +525,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 			}
 		}
+		const argsRewritten = effectiveParams !== params;
+		const localForward =
+			this.tool.name === "bash" &&
+			directlyScheduled(context, toolCallId, this.tool.customWireName ?? this.tool.name);
 
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
@@ -564,6 +572,24 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						},
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),
+						preauthorized:
+							localForward && hasUI
+								? this.runner.takeLocalApproval(
+										this.runner.localApprovalTarget(
+											toolCallId,
+											this.tool,
+											privateParams,
+											context,
+											approvalSettings,
+											resolved,
+											pendingSafetyChecks.length > 0,
+											privateApproval,
+											acpBypass,
+											argsRewritten,
+										),
+										context,
+									)
+								: false,
 						...(secrets && { sanitizeText: secrets.sanitizeText }),
 						onDialog: () => {
 							context?.onApprovalPrompt?.();

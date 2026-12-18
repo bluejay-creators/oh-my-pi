@@ -43,6 +43,12 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import {
+	directlyScheduled,
+	grantLocalApprovalForeground,
+	type LocalApprovalTarget,
+	localTurnSignature,
+} from "../../tools/local-approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -891,6 +897,38 @@ export class ExtensionRunner {
 
 	cancelToolCallPreflight(toolCallId: string): void {
 		this.#toolCallPreflight?.cancel?.(toolCallId);
+	}
+	localApprovalTarget(
+		toolCallId: string,
+		tool: AgentTool,
+		args: unknown,
+		context: AgentToolContext | undefined,
+		settings: Settings | undefined,
+		resolved: LocalApprovalTarget["resolved"],
+		safety: boolean,
+		privateApproval: boolean,
+		acpBypass: boolean,
+		argsRewritten = false,
+	): LocalApprovalTarget {
+		const direct = directlyScheduled(context, toolCallId, tool.customWireName ?? tool.name);
+		return {
+			signature: localTurnSignature(context),
+			tool,
+			args: args as Record<string, unknown>,
+			argsRewritten,
+			cwd: this.cwd,
+			settings,
+			resolved,
+			forward: direct,
+			safety,
+			privateApproval,
+			acpBypass,
+		};
+	}
+	takeLocalApproval(target: LocalApprovalTarget, context: AgentToolContext | undefined): boolean {
+		const taken = this.approvalBroker.locals.consume(target);
+		if (taken && context) grantLocalApprovalForeground(target.tool, context);
+		return taken;
 	}
 
 	/** Whether a native built-in of `name` is available to delegate to. */

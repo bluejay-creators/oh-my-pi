@@ -17,8 +17,14 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
-import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
-import "../../../src/ui/styles/panels/ask-dialog";
+import {
+	approvalProps,
+	formMedia,
+	HtmlFormDialog,
+	HtmlFormModel,
+	type HtmlFormProps,
+} from "../../../src/ui/forms/html-form";
+import { singleNode } from "../../../src/ui/extensions/render-output";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
 
@@ -60,6 +66,7 @@ interface FormTermOptions {
 	widgets?: number;
 	/** `showHardwareCursor`: whether the terminal's cursor marks the caret. */
 	terminalCursor?: () => boolean;
+	approval?: HtmlFormProps["approval"];
 }
 
 /** A focused HTML form dialog in a test terminal; dispose with `using`. */
@@ -78,6 +85,7 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 			model={model}
 			terminalRows={() => terminalRows}
 			skipNotice={skipNotice === undefined ? undefined : () => skipNotice}
+			approval={options.approval}
 			terminalCursor={options.terminalCursor}
 		/>
 	);
@@ -174,6 +182,22 @@ function highlighted(painted: readonly string[]): string[] {
 		.filter(text => text !== "");
 }
 
+test("native command approval preserves raw command and distinguishes omitted timeout from zero", () => {
+	for (const [approval, timeout] of [
+		[{ command: "git status && printf '%s' ok", cwd: "/tmp/test", effectiveTimeout: 300 }, "300 s"],
+		[
+			{ command: "echo allowed", cwd: "/tmp/test", timeout: 7200, effectiveTimeout: undefined, pty: true },
+			"disabled",
+		],
+	] as const) {
+		using f = formTerm('<form><input name="answer"></form>', { columns: 120, rows: 24, approval });
+		const text = f.text();
+		expect(approvalProps(approval).parameters).toContain(timeout);
+	}
+	expect(approvalProps({ command: "echo allowed", cwd: "/tmp/test", effectiveTimeout: 120 }).parameters).toContain(
+		"120 s",
+	);
+});
 test("native form checkboxes and option-note menus reach the submitted answers", async () => {
 	await using ui = await nativeShell();
 	const onSubmit = vi.fn();
@@ -202,6 +226,93 @@ test("native form checkboxes and option-note menus reach the submitted answers",
 	});
 });
 
+for (const interaction of ["keyboard", "click"] as const) {
+	test(`Approve once command and cwd submit once through native ${interaction}`, async () => {
+		await using ui = await nativeShell();
+		const approveOnce = vi.fn();
+		const onSubmit = vi.fn();
+		let timestamp = 0;
+		const model = new HtmlFormModel(
+			parseHtmlForm(`<form><label>Choice <input type="radio" name="choice" value="yes" checked>yes</label></form>`),
+			{ onSubmit, onCancel: noop },
+			{ focused: true, approveOnce, actions: [{ id: "approve-once", label: "Approve once" }], now: () => timestamp },
+		);
+		const command = "printf 'alpha  β雪\\nsecond argument'";
+		ui.shell.dock
+			.slot("ask")
+			.set(() =>
+				HtmlFormDialog({ model, approval: { command, cwd: "/tmp/ask-test", effectiveTimeout: undefined } }),
+			);
+		const node = singleNode(ui.shell.dock.slot("ask").view());
+		ui.shell.focus(node);
+		expect(ui.node("code").p.text).toBe(command);
+		if (interaction === "keyboard") ui.type("\t\u001b[C\r");
+		else ui.click("button", "action:approve-once");
+		expect(approveOnce).not.toHaveBeenCalled();
+		expect(onSubmit).not.toHaveBeenCalled();
+		timestamp = 500;
+		if (interaction === "keyboard") ui.type("\r\r");
+		else ui.click("button", "action:approve-once");
+		expect(approveOnce).toHaveBeenCalledTimes(1);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit).toHaveBeenCalledWith({ data: { choice: "yes" } });
+	});
+}
+
+test("native strict Ctrl+Enter approves after the common delay but Enter does not", async () => {
+	await using ui = await nativeShell();
+	const approveOnce = vi.fn();
+	const onSubmit = vi.fn();
+	let timestamp = 0;
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><input name="answer" value="yes"></form>`),
+		{ onSubmit, onCancel: noop },
+		{
+			focused: true,
+			approveOnce,
+			strictKeys: true,
+			now: () => timestamp,
+			actions: [{ id: "approve-once", label: "Approve once" }],
+		},
+	);
+	ui.shell.dock.slot("ask").set(() =>
+		HtmlFormDialog({
+			model,
+			approval: { command: "echo allowed", cwd: "/tmp/ask-test", effectiveTimeout: undefined },
+		}),
+	);
+	ui.shell.focus(singleNode(ui.shell.dock.slot("ask").view()));
+	ui.type("\t\u001b[C\r");
+	timestamp = 500;
+	ui.type("\r");
+	expect(approveOnce).not.toHaveBeenCalled();
+	ui.type("\x1b[13;5u");
+	expect(approveOnce).toHaveBeenCalledTimes(1);
+	expect(onSubmit).toHaveBeenCalledWith({ data: { answer: "yes" } });
+});
+
+test("long Bash approval source remains complete, wrapped and unmodified", async () => {
+	const command = `printf 'START_${"unique-0123456789-".repeat(140)}_END'`;
+	using f = formTerm('<form><input name="answer"></form>', {
+		columns: 100,
+		rows: 80,
+		approval: { command, cwd: "/tmp/ask-test", effectiveTimeout: undefined },
+	});
+	const painted = stripEscapes(f.text()).replaceAll("\n", "").replaceAll("│ ", "").replace(/\s*│/g, "");
+	expect(painted).toContain(command.slice(command.indexOf("'")));
+	expect(painted).not.toContain("…");
+	await using ui = await nativeShell();
+	const model = new HtmlFormModel(parseHtmlForm('<form><input name="answer"></form>'), {
+		onSubmit: noop,
+		onCancel: noop,
+	});
+	ui.shell.dock
+		.slot("ask")
+		.set(() => HtmlFormDialog({ model, approval: { command, cwd: "/tmp/ask-test", effectiveTimeout: undefined } }));
+	const native = ui.node("code");
+	expect(native.p.text).toBe(command);
+	expect(native.p.wrap).toBe(true);
+});
 const NATIVE_IMAGE = {
 	type: "image",
 	mimeType: "image/png",

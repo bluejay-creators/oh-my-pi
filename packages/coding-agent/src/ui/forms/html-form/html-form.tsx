@@ -34,6 +34,8 @@ import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
 import { fenced } from "../../transcript/figures/svg-figure";
+import { displayPath } from "../../tools/file-common";
+import type { LocalApprovalOffer } from "../../../tools/local-approval";
 
 export interface HtmlFormProps {
 	readonly model: HtmlFormModel;
@@ -51,16 +53,26 @@ export interface HtmlFormProps {
 	readonly timeout?: number;
 	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
 	readonly terminalCursor?: () => boolean;
+	/** Host-only exact command with full normalized args used to resolve the one-shot grant. */
+	readonly approval?: Pick<LocalApprovalOffer, "command" | "cwd" | "effectiveTimeout" | "timeout" | "pty">;
 }
 
 /** TSP token of each form span style; a new style fails to compile until it has one. */
 const STYLE: Record<FormSpanStyle, string> = { code: "code", strong: "strong", em: "em", mark: "mark" };
 
-/** Form spans as TSP spans. */
+/** Form spans as TSP spans, followed by host-only local approval display parameters. */
 export function tspSpans(spans: readonly FormSpan[]): TspSpan[] {
 	return spans.map(span => (span.style ? { s: STYLE[span.style], t: span.text } : { t: span.text }));
 }
+export function approvalProps(operation: NonNullable<HtmlFormProps["approval"]>) {
+	return {
+		command: operation.command,
+		cwd: displayPath(operation.cwd),
+		parameters: `timeout: ${operation.effectiveTimeout === undefined ? "disabled" : `${operation.effectiveTimeout} s`} · pty: ${operation.pty ?? false} · foreground: yes`,
+	} as const;
+}
 
+/** Project only owned chips; a matching glyph/number typed by the user stays in a plain run. */
 function editorDecor(document: AtomDocument | undefined) {
 	return document?.atoms.length ? document.atoms.map(atom => nativeAtomDecoration(atom)) : undefined;
 }
@@ -566,7 +578,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
 		model,
-		...(props.title ? { title: props.title } : {}),
+		...(props.approval ? { approval: props.approval } : {}),
 		terminalRows: props.terminalRows?.() ?? 40,
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
@@ -612,6 +624,29 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 						...groups.map(group => Group({ ...parts, group, reveal: reveal() })),
 					];
 				}}
+				{props.approval ? (
+					<col key="approval" motionKey="approval" role="omp.approval.card" gap="xs">
+						<text role="omp.approval.title" spans={[{ s: "warning", t: "HOST APPROVAL · one Bash only" }]} />
+						<text
+							role="omp.approval.warning"
+							spans={[
+								{
+									s: "warning",
+									t: "Approve only the exact next scheduled command. Did you request it? No command has run.",
+								},
+							]}
+						/>
+						<code role="omp.approval.command" wrap={() => true} text={approvalProps(props.approval).command} />
+						<text
+							role="omp.approval.cwd"
+							spans={[{ s: "path", t: `cwd: ${approvalProps(props.approval).cwd}` }]}
+						/>
+						<text
+							role="omp.approval.parameters"
+							spans={[{ s: "muted", t: approvalProps(props.approval).parameters }]}
+						/>
+					</col>
+				) : null}
 			</col>
 			{() => {
 				const notice = props.skipNotice?.();

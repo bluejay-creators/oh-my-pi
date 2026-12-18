@@ -30,6 +30,14 @@ export function clampTimeout(tool: ToolWithTimeout, rawTimeout?: number, maxTime
 	return Math.max(config.min, Math.min(config.max, capped));
 }
 
+/** The same effective Bash deadline the native approval preview shows and execution applies. */
+export function effectiveBashTimeout(timeout: number | undefined, maxTimeout: number | undefined): number | undefined {
+	const requested = timeout ?? TOOL_TIMEOUTS.bash.default;
+	return requested === 0 && !(maxTimeout && maxTimeout > 0)
+		? undefined
+		: clampTimeout("bash", requested === 0 ? maxTimeout : requested, maxTimeout);
+}
+
 /** Budgets for one `lsp` tool call, in seconds. */
 export interface LspTimeouts {
 	/** Wall-clock deadline for the whole call. */
