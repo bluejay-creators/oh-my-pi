@@ -747,6 +747,34 @@ describe("bash.patterns executable matching", () => {
 		expect(rows.at(-1)).toStartWith(`  ? ${segment} (`);
 	});
 
+	it.each(["echo hi && bash -c 'git push'", "true && xargs sh -c 'git push'"])(
+		"enforces the compound clause rule its renderer reports: %s",
+		command => {
+			const overrides = compound(["echo *", "allow"], ["true", "allow"], ["git push*", "prompt"]);
+			const promptBash = createBashTool(overrides);
+			expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+			expect(promptLines(promptBash, { command })).toContain(
+				`  ? ${command.split(" && ").at(-1)} (prompt: git push*)`,
+			);
+		},
+	);
+
+	it.each([
+		"echo hi; sh -c 'git push'",
+		"echo hi | bash -c 'git push'",
+		"(bash -c 'git push')",
+		"echo $(bash -c 'git push')",
+	])("enforces inline-shell restrictions outside a whole command: %s", command => {
+		expect(bashApproval(command, patterns(["git push*", "prompt"]))).toMatchObject({ policy: "prompt" });
+	});
+
+	it.each(["bash -c -x 'git push'", "bash -ce 'git push'", "bash -xc 'git push'"])(
+		"unwraps shell script option clusters: %s",
+		command => {
+			expect(bashApproval(command, patterns(["git push*", "prompt"]))).toEqual(prompted("git push*"));
+		},
+	);
+
 	it("keeps conservative matching when the parsed command is incomplete", () => {
 		const analyze = spyOn(natives, "analyzeBashApproval").mockReturnValue({
 			valid: false,

@@ -113,6 +113,7 @@ import {
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
+	lexShellCommand,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -341,10 +342,14 @@ function commandSegmentMatchesBashApprovalPattern(
 		!firstToken.includes("=") &&
 		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken));
 	if (hasExecutableToken && analysis?.valid && analysis.single?.expansionFree && dialect) {
-		return (
-			argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect) ||
-			restrictionSegments.some((segment, index) => index > 0 && bashApprovalPatternMatches(pattern, segment))
+		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect);
+	}
+	if (hasExecutableToken && analysis?.valid && analysis.andChain && dialect) {
+		const candidates = analysis.andChain.flatMap(clause =>
+			clause.simple?.expansionFree ? [clause.simple.argv] : [],
 		);
+		if (candidates.some(argv => argvScopedBashPatternMatches(pattern, argv, dialect))) return true;
+		return normalizeBashApprovalPattern(command).length > 0 && bashApprovalPatternMatches(pattern, command);
 	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
@@ -358,7 +363,10 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 	while (firstCommand < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[firstCommand]!)) firstCommand++;
 	const current = argv.slice(firstCommand);
 	if (current.length === 0 || depth >= 8) return [current];
-	const offset = executionTargetIndex(current);
+	const shellName = current[0]?.split("/").pop()?.toLowerCase();
+	const inlineShell =
+		shellName === "sh" || shellName === "bash" || shellName === "zsh" || shellName === "dash" || shellName === "ksh";
+	const offset = inlineShell ? 0 : executionTargetIndex(current);
 	if (offset === "reject") return [current];
 	const views: (readonly string[])[] = [current];
 	if (offset === 0) {
@@ -367,16 +375,27 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 			let index = 1;
 			while (index < current.length && current[index]!.startsWith("-")) index++;
 			if (index < current.length) views.push(...approvalExecutionArgvs(current.slice(index), dialect, depth + 1));
-		} else if (name === "sh" || name === "bash" || name === "zsh" || name === "dash" || name === "ksh") {
+		} else if (inlineShell) {
+			let scriptIndex = -1;
+			let bareC = false;
 			for (let index = 1; index < current.length; index++) {
-				if (!/^-[a-zA-Z]*c$/u.test(current[index]!)) continue;
-				const scriptIndex = current[index + 1] === "--" ? index + 2 : index + 1;
-				if (scriptIndex >= current.length) break;
+				const word = current[index]!;
+				if (word === "--") continue;
+				if (/^-[a-zA-Z]+$/.test(word)) {
+					if (bareC) scriptIndex++;
+					if (word.includes("c")) {
+						bareC = word === "-c";
+						scriptIndex = index + 1;
+					}
+					continue;
+				}
+				break;
+			}
+			if (scriptIndex > 0 && scriptIndex < current.length) {
 				const inner = analyzeBashApproval(current[scriptIndex]!, dialect);
 				if (inner.valid && inner.single?.expansionFree) {
 					views.push(...approvalExecutionArgvs(inner.single.argv, dialect, depth + 1));
 				}
-				break;
 			}
 		}
 		return views;
@@ -387,7 +406,7 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 
 /** Match from executable position on contiguous argv words, never from a later quoted data argument. */
 function argvScopedBashPatternMatches(pattern: string, argv: readonly string[], dialect: "bash" | "zsh"): boolean {
-	const views = approvalExecutionArgvs(argv, dialect);
+	const views = approvalExecutionArgvs(argv, dialect, 1);
 	return views.some(unwrapped => argvViewBashPatternMatches(pattern, unwrapped));
 }
 
@@ -475,6 +494,45 @@ function simpleCommandAllowsRule(
 	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
 }
 
+/** Find the raw command segment that produced an analyzer's decoded view. */
+function rawRestrictionSegment(command: string, decoded: string): string | undefined {
+	const tokens = lexShellCommand(command);
+	for (let start = 0; start < tokens.length; start++) {
+		if (tokens[start]!.kind !== "word") continue;
+		const words: string[] = [];
+		for (let end = start; end < tokens.length; end++) {
+			const token = tokens[end]!;
+			if (token.kind === "separator") {
+				if (/[\n;&|)]/.test(token.raw)) break;
+				if (token.raw.includes("(")) break;
+				continue;
+			}
+			words.push(token.value);
+			if (words.join(" ") === decoded)
+				return tokens
+					.slice(start, end + 1)
+					.map(token => token.raw)
+					.join("");
+		}
+	}
+	return undefined;
+}
+
+/** Clause argv is authoritative for its quote-decoded restriction segment. */
+function restrictionSegmentAnalysis(
+	command: string,
+	analysis: BashApprovalAnalysis,
+	segment: string,
+	dialect: "bash" | "zsh",
+): BashApprovalAnalysis {
+	if (analysis.single?.text === segment) return analysis;
+	const clause = analysis.andChain?.find(clause => clause.restrictionSegments.includes(segment));
+	if (clause) {
+		return clause.simple?.expansionFree ? analyzeBashApproval(clause.text, dialect) : clauseApprovalAnalysis(clause);
+	}
+	return analyzeBashApproval(rawRestrictionSegment(command, segment) ?? segment, dialect);
+}
+
 function findNonCompoundBashRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
@@ -484,7 +542,11 @@ function findNonCompoundBashRestrictionRule(
 ): BashApprovalPatternRule | undefined {
 	const segmentMatch = (segment: string, rule: BashApprovalPatternRule): boolean => {
 		const segmentAnalysis =
-			analysis?.single?.text === segment ? analysis : dialect ? analyzeBashApproval(segment, dialect) : null;
+			analysis?.valid && dialect
+				? restrictionSegmentAnalysis(command, analysis, segment, dialect)
+				: dialect
+					? analyzeBashApproval(segment, dialect)
+					: null;
 		return commandSegmentMatchesBashApprovalPattern(
 			segment,
 			rule.match,
