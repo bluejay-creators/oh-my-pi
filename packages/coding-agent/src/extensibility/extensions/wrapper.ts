@@ -19,6 +19,8 @@ import {
 	denyError,
 	extensionAnswerable,
 	recordApprovalGrant,
+	bashApprovalArgs,
+	bashApprovalArgsDigest,
 	buildApprovalPrompt,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -537,6 +539,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
+			const approvedBashArgs = this.tool.name === "bash" ? bashApprovalArgs(effectiveParams) : undefined;
+			const approvedBashArgsDigest = bashApprovalArgsDigest(approvedBashArgs);
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
 				outcome = await this.runner.approvalBroker.request(
@@ -561,6 +565,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 							approvalMode,
 							safetyChecks,
+							...(approvedBashArgsDigest ? { bash_args_sha256: approvedBashArgsDigest } : {}),
+							...(approvedBashArgs ? { bash_args: approvedBashArgs } : {}),
 						},
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),

@@ -1723,6 +1723,10 @@ export interface ToolApprovalRequestedEvent {
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/** Exact final approved Bash execution parameters, present only when a nonempty cwd can be attested. */
+	bash_args?: { command: string; cwd: string };
+	/** Host-attested raw Bash arguments as SHA-256 of canonical {command,cwd} JSON, exactly matching `bash_args`. */
+	bash_args_sha256?: string;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */

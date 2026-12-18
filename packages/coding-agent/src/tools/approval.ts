@@ -19,6 +19,7 @@ import type {
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import type { Settings } from "../config/settings";
 import type {
 	ExtensionApprovalAnswer,
@@ -50,6 +51,19 @@ import {
 import { expandTilde, resolveToCwd } from "./path-utils";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
+
+/** Host-only exact approved Bash execution parameters, never inferred from a prompt. */
+export function bashApprovalArgs(args: unknown): { command: string; cwd: string } | undefined {
+	if (!isRecord(args) || typeof args.command !== "string" || typeof args.cwd !== "string" || !args.cwd) return undefined;
+	return { command: args.command, cwd: args.cwd };
+}
+
+/** Attest the exact approved Bash argv, not a lesson to infer from its presentation. */
+export function bashApprovalArgsDigest(args: unknown): string | undefined {
+	if (!isRecord(args) || typeof args.command !== "string") return undefined;
+	const cwd = typeof args.cwd === "string" ? args.cwd : "";
+	return createHash("sha256").update(JSON.stringify({ command: args.command, cwd })).digest("hex");
+}
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
 
