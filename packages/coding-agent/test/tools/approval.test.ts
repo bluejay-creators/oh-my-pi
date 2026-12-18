@@ -632,7 +632,7 @@ describe("bash.patterns executable matching", () => {
 	it("scopes quoted prose and finds the real invocation in the same compound line", () => {
 		const overrides = patterns(["gh pr merge*", "prompt"]);
 		expect(bashApproval('echo start; mytool send "please gh pr merge later"', overrides)).toBe("exec");
-		expect(bashApproval('echo start; gh pr merge 3', overrides)).toEqual(prompted("gh pr merge*"));
+		expect(bashApproval("echo start; gh pr merge 3", overrides)).toEqual(prompted("gh pr merge*"));
 		expect(bashApproval('echo start && mytool send "please gh pr merge later" && gh pr merge 3', overrides)).toEqual(
 			prompted("gh pr merge*"),
 		);
@@ -769,12 +769,34 @@ describe("bash.patterns executable matching", () => {
 		expect(bashApproval(command, patterns(["git push*", "prompt"]))).toMatchObject({ policy: "prompt" });
 	});
 
-	it.each(["bash -c -x 'git push'", "bash -ce 'git push'", "bash -xc 'git push'"])(
-		"unwraps shell script option clusters: %s",
-		command => {
-			expect(bashApproval(command, patterns(["git push*", "prompt"]))).toEqual(prompted("git push*"));
-		},
-	);
+	it.each([
+		"bash -c -- 'git push'",
+		"bash -o pipefail -c 'git push'",
+		"bash --norc -c 'git push'",
+		"bash -O extglob -c 'git push'",
+		"bash -lc 'git push'",
+		"bash -e -c 'git push'",
+		"zsh -o x -c 'git push'",
+		"bash -c -x 'git push'",
+		"bash -ce 'git push'",
+		"bash -xc 'git push'",
+	])("enforces and reports inline-shell options: %s", command => {
+		const overrides = compound(["echo *", "allow"], ["bash *", "allow"], ["zsh *", "allow"], ["git push*", "prompt"]);
+		const promptBash = createBashTool(overrides);
+		const compoundCommand = `echo hi && ${command}`;
+		expect(bashApproval(compoundCommand, overrides)).toEqual(prompted("git push*"));
+		expect(promptLines(promptBash, { command: compoundCommand })).toEqual([
+			"Allow tool: bash",
+			"Command:",
+			"  ✓ echo hi (allowed: echo *)",
+			`  ? ${command} (prompt: git push*)`,
+		]);
+	});
+
+	it("does not prompt on shell options in quoted prose", () => {
+		expect(bashApproval('echo "run bash -c -- git push later"', patterns(["git push*", "prompt"]))).toBe("exec");
+		expect(bashApproval('echo "run bash -o pipefail -c git push"', patterns(["git push*", "prompt"]))).toBe("exec");
+	});
 
 	it("keeps conservative matching when the parsed command is incomplete", () => {
 		const analyze = spyOn(natives, "analyzeBashApproval").mockReturnValue({

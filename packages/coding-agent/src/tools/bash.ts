@@ -376,21 +376,26 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 			while (index < current.length && current[index]!.startsWith("-")) index++;
 			if (index < current.length) views.push(...approvalExecutionArgvs(current.slice(index), dialect, depth + 1));
 		} else if (inlineShell) {
-			let scriptIndex = -1;
-			let bareC = false;
-			for (let index = 1; index < current.length; index++) {
+			let seenC = false;
+			let index = 1;
+			for (; index < current.length; index++) {
 				const word = current[index]!;
-				if (word === "--") continue;
-				if (/^-[a-zA-Z]+$/.test(word)) {
-					if (bareC) scriptIndex++;
-					if (word.includes("c")) {
-						bareC = word === "-c";
-						scriptIndex = index + 1;
-					}
+				if (word === "--") {
+					index++;
+					break;
+				}
+				if (/^[-+][oO]$/.test(word) || word === "--rcfile" || word === "--init-file") {
+					index++;
+					continue;
+				}
+				if (word.startsWith("--")) continue;
+				if (/^[-+][a-zA-Z]+$/.test(word)) {
+					if (word[0] === "-" && word.includes("c")) seenC = true;
 					continue;
 				}
 				break;
 			}
+			const scriptIndex = seenC ? index : -1;
 			if (scriptIndex > 0 && scriptIndex < current.length) {
 				const inner = analyzeBashApproval(current[scriptIndex]!, dialect);
 				if (inner.valid && inner.single?.expansionFree) {
