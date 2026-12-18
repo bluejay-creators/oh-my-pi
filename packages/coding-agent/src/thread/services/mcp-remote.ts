@@ -117,6 +117,11 @@ export class RemoteMCPManager
 		return reply.tools;
 	}
 
+	/** Worker-hosted extensions do not directly own the parent thread's stdio attachments. */
+	ownLease(_serverName: string, _hostSessionId: string): undefined {
+		return undefined;
+	}
+
 	/** Closes the view on main and drops this worker's cached copy of it. */
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
 		const grants = this.#remote.callSync("closeToolScope", scope);

@@ -11908,6 +11908,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Frozen copies, as the extension runner hands out: extensions never edit the records `skill://` resolves.
 		const getSkills = () => this.skills.map(readonlySkillCopy);
 		return {
+			mcp: { ownLease: async () => undefined },
 			ui: noOpUIContext,
 			mode: "print",
 			hasUI: false,

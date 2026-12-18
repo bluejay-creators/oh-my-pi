@@ -57,6 +57,7 @@ import type { LoopConditionConfig } from "../../modes/view-model/status-line/loo
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
+import type { McpOwnedLease } from "../../mcp/host/contract";
 import type {
 	Api,
 	AssistantMessage,
@@ -996,7 +997,13 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface ExtensionMcpContext {
+	/** Prove this session's live stdio MCP attachment without starting or reconnecting one. */
+	ownLease(server: string): Promise<McpOwnedLease | undefined>;
+}
+
 export interface ExtensionContext {
+	mcp: ExtensionMcpContext;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -2837,6 +2844,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	ownMcpLease?: (server: string) => Promise<McpOwnedLease | undefined>;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
 	abort: () => void;

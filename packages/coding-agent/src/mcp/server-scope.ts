@@ -5,6 +5,7 @@
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { McpOwnedLease } from "./host/contract";
 import type { MCPToolDetails } from "../tools/details/mcp";
 import type {
 	MCPManagerApi,
@@ -104,6 +105,11 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return this.base.addNotificationListener((serverName, method, params) => {
 			if (this.#has(serverName)) listener(serverName, method, params);
 		});
+	}
+
+	ownLease(name: string, hostSessionId: string): McpOwnedLease | undefined {
+		if (!this.#has(name)) return undefined;
+		return this.base.ownLease(name, hostSessionId);
 	}
 
 	getConnectedServers(): string[] {

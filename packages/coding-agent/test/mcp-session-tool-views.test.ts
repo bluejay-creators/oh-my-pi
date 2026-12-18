@@ -352,6 +352,12 @@ describe("per-session MCP tool views", () => {
 		expect(own.issuer).not.toBe(foreign.issuer);
 	}, 30_000);
 
+	it("never lends the worker a proof of the main thread's stdio attachment", async () => {
+		await connect();
+		const worker = new RemoteMCPManager(new InThreadManagerLink(manager));
+		expect(worker.ownLease("alpha", "worker-session")).toBeUndefined();
+	});
+
 	it("a tools change queued at dispose fetches no tools for the closed view", async () => {
 		await connect();
 		// The follower runs in a worker: its manager reaches main's over the link.

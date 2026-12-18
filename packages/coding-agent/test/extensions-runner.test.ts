@@ -344,6 +344,23 @@ describe("ExtensionRunner", () => {
 		expect([runner.cwd, runner.createContext().cwd]).toEqual([dirB, dirB]);
 	});
 
+	it("exposes only the leased stdio attachment supplied by the host", async () => {
+		const result = {
+			serverName: "shared-fixture",
+			hostSessionId: "session-1",
+			leaseId: "lease-1",
+			childPid: 120,
+			tunnelBound: true,
+			exclusive: true,
+			custodyRevision: 1,
+		} as const;
+		const runner = bareRunner();
+		init(runner, { context: { ownMcpLease: async () => result } });
+		expect(await runner.createContext().mcp.ownLease("shared-fixture")).toEqual(result);
+		const unsupported = bareRunner();
+		expect(await unsupported.createContext().mcp.ownLease("shared-fixture")).toBeUndefined();
+	});
+
 	it("exposes the initialized host mode to extension contexts", () => {
 		const runner = bareRunner();
 		expect(runner.createContext().mode).toBe("print");
