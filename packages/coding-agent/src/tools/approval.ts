@@ -27,6 +27,7 @@ import type {
 	ExtensionUIContext,
 	ToolApprovalRequestedEvent,
 	ToolApprovalResolvedEvent,
+	ToolApprovalTimedOutEvent,
 } from "../extensibility/extensions/types";
 import {
 	type ApprovalRecordSink,
@@ -963,13 +964,19 @@ export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
 	signal?: AbortSignal,
+	/**
+	 * Optional deadline for the dialog, in milliseconds. Hosts that render a countdown (the interactive
+	 * TUI's `ApprovalDialog`) show it and call `onTimeout` when it expires; the broker's own timer is the
+	 * canonical trigger and already rejects the request. Other hosts ignore this.
+	 */
+	timeout?: { timeout: number; onTimeout?: () => void },
 ): Promise<ExtensionApprovalAnswer> {
-	const dialogOptions = signal ? { signal } : undefined;
+	const dialogOptions = {
+		...(signal ? { signal } : {}),
+		...(timeout ? { timeout: timeout.timeout, onTimeout: timeout.onTimeout } : {}),
+	};
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
-	return approvalAnswerForChoice(
-		prompt,
-		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
-	);
+	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }));
 }
 
 /**
@@ -1018,10 +1025,28 @@ export interface ApprovalOutcome {
 
 /** Where a broker reports its approvals: the runner's event handlers and the session journal. */
 export interface ApprovalBrokerReporting {
-	hasHandlers(type: "tool_approval_requested" | "tool_approval_resolved"): boolean;
-	emit(event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): Promise<unknown>;
+	hasHandlers(type: "tool_approval_requested" | "tool_approval_resolved" | "tool_approval_timed_out"): boolean;
+	emit(event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent | ToolApprovalTimedOutEvent): Promise<unknown>;
 	/** The session journal the records go to; read per request, as the runner's session can change. */
 	records(): ApprovalRecordSink;
+	/**
+	 * Per-request deadline read from settings, in **seconds**. Returning `undefined` or `0` arms no
+	 * timer; the dialog waits indefinitely (legacy behavior). Read when the dialog opens, so a live
+	 * config reload applies to the next approval.
+	 */
+	approvalTimeoutSeconds?(): number | undefined;
+	/** True when an expired approval should emit `tool_approval_timed_out` (escalation hook). */
+	approvalTimeoutEscalate?(): boolean;
+}
+
+/** Thrown from `ApprovalBroker.request` when the dialog's countdown expired without an answer.
+ * The broker has already recorded the denial and (when enabled) emitted `tool_approval_timed_out`
+ * before this rejects, so a caller's catch reports the same timeout to the tool result. */
+export class ToolApprovalTimeoutError extends Error {
+	constructor(readonly approvalId: string, readonly details: string) {
+		super(`Tool approval timed out (tools.approvalTimeout).\n${details}`);
+		this.name = "ToolApprovalTimeoutError";
+	}
 }
 
 interface OpenApproval {
@@ -1100,9 +1125,11 @@ export class ApprovalBroker {
 			});
 		};
 		let outcome: ApprovalOutcome;
+		let renderedPrompt: ExtensionApprovalPrompt | undefined;
 		try {
 			const prompt =
 				ui || requestedHandlers || resolvedHandlers ? await untilAborted(signal, buildPrompt) : undefined;
+			renderedPrompt = prompt;
 			if (prompt) {
 				// An abort can land between the render and here. Past this check `#settle` emits
 				// `tool_approval_requested` without awaiting first, so `announced` matches what handlers saw.
@@ -1114,6 +1141,11 @@ export class ApprovalBroker {
 				outcome = { answer: "deny", by: "local" };
 			}
 		} catch (error) {
+			if (error instanceof ToolApprovalTimeoutError) {
+				await reportResolved(false, "local", error.message);
+				await this.#reportTimedOut(subject, announced, renderedPrompt?.compact);
+				throw error;
+			}
 			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
 			throw error;
 		}
@@ -1124,6 +1156,26 @@ export class ApprovalBroker {
 		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
+	}
+
+	/** Emit `tool_approval_timed_out` for an expired request when an escalation handler is listening and settings allow. */
+	async #reportTimedOut(
+		subject: ApprovalRequestSubject,
+		announced: boolean,
+		previewText?: string,
+	): Promise<void> {
+		if (!announced) return;
+		if (this.reporting.approvalTimeoutEscalate?.() === false) return;
+		if (!this.reporting.hasHandlers("tool_approval_timed_out")) return;
+		await this.reporting.emit({
+			type: "tool_approval_timed_out",
+			sessionId: subject.sessionId,
+			approvalId: subject.approvalId,
+			toolCallId: subject.toolCallId,
+			toolName: subject.toolName,
+			preview: previewText ?? subject.reason ?? subject.toolName,
+			timeoutMs: (this.reporting.approvalTimeoutSeconds?.() ?? 0) * 1000,
+		});
 	}
 
 	async #settle(
@@ -1137,10 +1189,13 @@ export class ApprovalBroker {
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
+		let timeoutTimer: Timer | undefined;
 		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
 		const finish = (outcome: ApprovalOutcome | Error): void => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timeoutTimer);
+			timeoutTimer = undefined;
 			this.#open.delete(subject.approvalId);
 			signal?.removeEventListener("abort", onAbort);
 			dialog.abort();
@@ -1160,6 +1215,18 @@ export class ApprovalBroker {
 				},
 			});
 		}
+		// The configured deadline, in seconds. Unset or 0: no timer, dialog waits indefinitely.
+		const timeoutSeconds = this.reporting.approvalTimeoutSeconds?.() ?? 0;
+		const timeoutMs = timeoutSeconds > 0 ? timeoutSeconds * 1000 : undefined;
+		/** Both triggers (the broker's own timer and a UI-managed countdown) call this once. */
+		const onTimeout = (): void => {
+			finish(new ToolApprovalTimeoutError(subject.approvalId, prompt.full));
+		};
+		if (timeoutMs !== undefined) {
+			timeoutTimer = setTimeout(onTimeout, timeoutMs);
+			// Don't keep a test process or CLI alive solely on behalf of an unanswered dialog.
+			if (typeof timeoutTimer === "object" && "unref" in timeoutTimer) timeoutTimer.unref();
+		}
 		void (async () => {
 			// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work never holds
 			// an aborted call. Handlers get their own copy of the prompt: editing it (to redact, say) changes
@@ -1169,7 +1236,13 @@ export class ApprovalBroker {
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+			const answer = await presentApproval(
+				ui,
+				prompt,
+				dialog.signal,
+				timeoutMs !== undefined ? { timeout: timeoutMs, onTimeout } : undefined,
+			);
+			finish({ answer, by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);
