@@ -128,6 +128,16 @@ describe("bash gate for tool-command lines", () => {
 		});
 	});
 
+	it("retains wrapper restrictions after literal tool commands", () => {
+		const settings = { "bash.patterns": [{ match: "sudo *", approval: "prompt" }] };
+		for (const command of [
+			`${COMMENT_TOOL} body=hi && ${ISSUE_TOOL} title=y && sudo ls`,
+			`${COMMENT_TOOL} body=hi && sudo -i`,
+		]) {
+			expect(bashApproval(command, settings)).toMatchObject({ policy: "prompt" });
+		}
+	});
+
 	it("keeps the shell's gate for arguments whose value the line does not state", () => {
 		expectShellGate([
 			// Argument sources: the host reads a file or stdin into the call.

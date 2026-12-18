@@ -658,6 +658,95 @@ describe("bash.patterns executable matching", () => {
 		expect(bashApproval('echo "mytool --danger in prose"', overrides)).toBe("exec");
 	});
 
+	it.each([
+		["sudo ls", "sudo *", "prompt"],
+		["sudo su", "sudo *", "prompt"],
+		["sudo -E bash", "sudo *", "prompt"],
+		["FOO=1 sudo ls", "sudo *", "prompt"],
+		["sudo -l", "sudo *", "prompt"],
+		["sudo -k ls", "sudo *", "prompt"],
+		["sudo -i", "sudo *", "prompt"],
+		["sudo -s", "sudo *", "prompt"],
+		["sudo --login", "sudo *", "prompt"],
+		["sudo --shell", "sudo *", "prompt"],
+		["sudo -iu root", "sudo *", "prompt"],
+		["sudo -u x -i", "sudo *", "prompt"],
+		["sudo -E -s", "sudo *", "prompt"],
+		["env -S 'ls'", "env *", "prompt"],
+		["timeout 5 ls", "timeout *", "prompt"],
+		["nohup ls", "nohup *", "prompt"],
+		["nice ls", "nice *", "prompt"],
+		["env FOO=1 ls", "env *", "prompt"],
+		["command ls", "command *", "prompt"],
+		["xargs rm", "xargs *", "prompt"],
+		["xargs -0 rm -rf", "xargs *", "prompt"],
+		["bash ./deploy.sh", "bash *", "prompt"],
+		["bash -c 'ls'", "bash *", "prompt"],
+		["zsh -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["dash -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["ksh -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["sh deploy.sh", "sh *", "prompt"],
+		["sh -c 'ls'", "sh *", "prompt"],
+		["nice sudo ls", "*sudo *", "prompt"],
+		["env sudo ls", "*sudo *", "prompt"],
+		["command sudo ls", "*sudo *", "prompt"],
+		["exec sudo ls", "*sudo *", "prompt"],
+		["sudo -i git push", "*git push*", "prompt"],
+		["sudo -s git push", "*git push*", "prompt"],
+		["env -S 'git push'", "*git push*", "prompt"],
+		["bash -c -- 'git push'", "*git push*", "prompt"],
+		["nohup nohup nohup nohup nohup nohup nohup nohup nohup git push", "*git push*", "prompt"],
+		["eval 'git push'", "*git push*", "prompt"],
+		["watch git push", "*git push*", "prompt"],
+		["parallel git push ::: a", "*git push*", "prompt"],
+		["ssh host git push", "*git push*", "prompt"],
+		["xargs -I {} git push", "*git push*", "prompt"],
+		["sudo -i rm -rf /tmp/x", "*rm -rf*", "deny"],
+		['eval "rm -rf /tmp/x"', "*rm -rf*", "deny"],
+		["git rm -rf x", "*rm -rf*", "deny"],
+		["git commit --no-verify -m x", "*--no-verify*", "prompt"],
+		["git push --force", "*push --force*", "prompt"],
+		["git push", "git*push*", "prompt"],
+		["git push --force", "git*push*", "prompt"],
+		["git -c a=b push --force", "git*push*", "prompt"],
+		["git push", "*push*", "prompt"],
+		["/usr/bin/git push", "*push*", "prompt"],
+		["git -C . push", "*push*", "prompt"],
+		["cat .env", "*.env*", "prompt"],
+		["sudo ls", "sudo*", "prompt"],
+		["sudo -i", "sudo*", "prompt"],
+		["git reset --hard", "*git*reset* --hard*", "deny"],
+	] satisfies [string, string, Policy][])("preserves restrictions for %s with %s", (command, match, policy) => {
+		expect(bashApproval(command, patterns([match, policy], ["*", "allow"]))).toMatchObject({ policy });
+	});
+
+	it.each([
+		["sudo *", "sudo ls"],
+		["timeout *", "timeout 5 ls"],
+		["nohup *", "nohup ls"],
+		["nice *", "nice ls"],
+		["env *", "env FOO=1 ls"],
+		["command *", "command ls"],
+		["xargs *", "xargs ls"],
+		["bash *", "bash ./x.sh"],
+	])("labels the matching clause for %s", (match, segment) => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], [match, "prompt"], ["*", "allow"]));
+		const rows = promptLines(promptBash, { command: `echo hi && ${segment}` });
+		expect(rows).toContain(`  ? ${segment} (prompt: ${match})`);
+	});
+
+	it.each([
+		["*--no-verify*", "git commit --no-verify"],
+		["*push --force*", "git push --force"],
+		["*git push*", "env -S 'git push'"],
+		["bash *", "bash -c 'cd x && git push'"],
+	])("retains per-clause rendering for %s", (match, segment) => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], [match, "prompt"]));
+		const rows = promptLines(promptBash, { command: `echo hi && ${segment}` });
+		expect(rows).toContain("  ✓ echo hi (allowed: echo *)");
+		expect(rows.at(-1)).toStartWith(`  ? ${segment} (`);
+	});
+
 	it("keeps conservative matching when the parsed command is incomplete", () => {
 		const analyze = spyOn(natives, "analyzeBashApproval").mockReturnValue({
 			valid: false,
