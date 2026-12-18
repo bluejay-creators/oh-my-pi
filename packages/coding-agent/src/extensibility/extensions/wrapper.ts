@@ -19,6 +19,7 @@ import {
 	denyError,
 	extensionAnswerable,
 	recordApprovalGrant,
+	bashApprovalArgsDigest,
 	buildApprovalPrompt,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -37,6 +38,9 @@ import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } f
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { BashApprovalArgs } from "../../tools/approval";
+
+type ApprovalExecutionAttestor = { approvalExecutionArgs?: (args: unknown) => BashApprovalArgs | undefined };
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -537,6 +541,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
+			const approvedBashArgs =
+				!privateApproval && this.tool.name === "bash"
+					? (this.tool as ApprovalExecutionAttestor).approvalExecutionArgs?.(effectiveParams)
+					: undefined;
+			const approvedBashArgsDigest = bashApprovalArgsDigest(approvedBashArgs);
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
 				outcome = await this.runner.approvalBroker.request(
@@ -560,7 +569,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 							approvalMode,
+							...(resolved.source ? { source: resolved.source } : {}),
+							...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
 							safetyChecks,
+							...(approvedBashArgsDigest ? { bash_args_sha256: approvedBashArgsDigest } : {}),
+							...(approvedBashArgs ? { bash_args: approvedBashArgs } : {}),
 						},
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),

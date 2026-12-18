@@ -1722,7 +1722,15 @@ export interface ToolApprovalRequestedEvent {
 	toolCallId: string;
 	toolName: string;
 	reason?: string;
+	/** Whether the approval mode, a matched user/tool rule, or a folder restriction raised this prompt. */
+	source?: "tool" | "user" | "mode" | "restriction";
+	/** The exact approval-policy key when a rule matched. */
+	policyKey?: string;
 	approvalMode: ApprovalMode;
+	/** Exact nonsecret Bash execution parameters, with their resolved starting directory. */
+	bash_args?: { command: string; cwd: string; [field: string]: unknown };
+	/** SHA-256 of the recursively sorted JSON of every field in `bash_args`. */
+	bash_args_sha256?: string;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */

@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import * as approvals from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -13,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ToolApprovalRequestedEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -45,6 +47,38 @@ const openDialogs: Array<PromiseWithResolvers<ClientBridgePermissionOutcome>> = 
 const OLD = "/tmp/old.ts";
 const NEW = "/tmp/new.ts";
 const GONE = "/tmp/gone.ts";
+
+it("omits an unknown approval source instead of claiming a mode prompt", async () => {
+	let captured: ToolApprovalRequestedEvent | undefined;
+	const broker = new ApprovalBroker({
+		hasHandlers: () => true,
+		emit: async event => { if (event.type === "tool_approval_requested") captured = event; },
+		records: () => SessionManager.inMemory(),
+	});
+	const runner = {
+		consumeLoopToolCall: () => false, consumeToolCallEmitted: () => false, runScoped<T>(fn: () => T): T { return fn(); },
+		hasHandlers: () => false, hasUI: () => true, hasSessionApproval: () => false, sessionId: "source-test",
+		approvalBroker: broker,
+		getUIContext: () => ({ approve: async (_prompt: unknown, options?: { signal?: AbortSignal }) => {
+			const pending = Promise.withResolvers<"deny">();
+			options?.signal?.addEventListener("abort", () => pending.resolve("deny"), { once: true });
+			return pending.promise;
+		}, notify: () => {} }),
+	} as unknown as ExtensionRunner;
+	const tool = makeFakeTool("source-test-tool");
+	tool.approval = () => ({ policy: "prompt", tier: "exec", override: true });
+	const resolver = spyOn(approvals, "resolveApproval").mockReturnValue({ policy: "prompt", tier: "exec", override: false });
+	try {
+		const execution = new ExtensionToolWrapper(tool, runner).execute("source-test-call", {});
+		for (let count = 0; !captured && count < 100; count++) await Promise.resolve();
+		expect(captured && Object.hasOwn(captured, "source")).toBe(false);
+		expect(captured?.answerable).toBe(true);
+		expect(broker.resolve(captured?.approvalId ?? "", "deny")).toBe(true);
+		await expect(execution).rejects.toThrow(/denied/);
+	} finally {
+		resolver.mockRestore();
+	}
+});
 
 type Decision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 const selected = (kind: Decision): ClientBridgePermissionOutcome => ({ outcome: "selected", optionId: kind, kind });
@@ -381,7 +415,9 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 });
 
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
-	const events: Array<{ type: string; approved?: boolean }> = [];
+	const events: Array<
+		Record<string, unknown> & { type: ToolApprovalRequestedEvent["type"] | "tool_approval_resolved" }
+	> = [];
 	const requestedHeld = Promise.withResolvers<void>();
 	const runner = {
 		consumeToolCallEmitted: () => false,
@@ -390,12 +426,11 @@ it("emits approval events to extensions while an ACP permission request waits, w
 		sessionId: "acp-permission-test",
 		runScoped: <T>(fn: () => T): T => fn(),
 		hasHandlers: (type: string) => type === "tool_approval_requested" || type === "tool_approval_resolved",
-		async emit(event: { type: string; approved?: boolean }) {
-			events.push(
-				event.type === "tool_approval_resolved"
-					? { type: event.type, approved: event.approved }
-					: { type: event.type },
-			);
+		async emit(event: ToolApprovalRequestedEvent | { type: "tool_approval_resolved"; approved: boolean }) {
+			if (event.type === "tool_approval_requested") {
+				const { signal: _signal, ...payload } = event;
+				events.push(payload);
+			} else events.push(event);
 			if (event.type === "tool_approval_requested") await requestedHeld.promise;
 		},
 	} as unknown as ExtensionRunner;
@@ -412,11 +447,14 @@ it("emits approval events to extensions while an ACP permission request waits, w
 	const call = run("bash", { command: "echo hi" }, { ctx: { settings: Settings.isolated(settings) } as never });
 	// The client dialog opens while the extension's requested handler still holds.
 	await opened;
-	expect(events).toEqual([{ type: "tool_approval_requested" }]);
+	expect(events[0]).toMatchObject({ type: "tool_approval_requested", toolName: "bash" });
+	expect(events[0].bash_args).toBeUndefined();
+	expect(events[0].bash_args_sha256).toBeUndefined();
 	openDialogs.at(-1)!.resolve(selected("allow_once"));
 	await withTimeout(call, 1_000, "ACP-approved call waited on a held extension handler");
 	expect(bashTool.executeCalls).toBe(1);
-	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
+	expect(events.map(event => event.type)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	expect(events[1]).toMatchObject({ approved: true });
 	requestedHeld.resolve();
 });
 
