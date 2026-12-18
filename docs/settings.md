@@ -262,6 +262,8 @@ bashInterceptor:
 
 The named replacement tool must be available in the current session or the interceptor does not block the Bash call. For a detailed comparison of permission policy and dedicated-tool routing, including compound-command behavior and ordering, see [the Bash tool documentation](tools/bash.md#command-policy-and-dedicated-tool-routing).
 
+Each rule accepts an optional `allowIntent: true`. When set, the rule is skipped for any command whose original text carries an explicit non-empty intent marker — a leading `INTENT="<reason>"` environment assignment or a trailing `# intent: <reason>` comment. Empty reasons do not bypass. The bypass suppresses only the redirect; approval rules still apply. Defaults to `false`.
+
 ### Tool interceptor rules
 
 `toolInterceptor` intercepts tool calls before the approval prompt runs, using regular expressions (`pattern`), natural-language yes/no questions evaluated by the session's `judge` model role (`question`), or both (`pattern` as a 0ms prefilter for `question`):

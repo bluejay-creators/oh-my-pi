@@ -179,6 +179,33 @@ bashInterceptor:
 
 An interceptor rule only applies when its `tool` is available in the current session. If `read` is disabled, a `cat` rule targeting `read` does not block the Bash call. This makes the interceptor a best-effort capability preference rather than an execution-security boundary.
 
+#### `allowIntent`: explicit-intent escape hatch
+
+Set `allowIntent: true` on a rule to opt it into an explicit escape hatch. When the **original** command carries a non-empty intent marker — a leading `INTENT="<reason>"` environment assignment or a trailing `# intent: <reason>` comment — that rule is skipped. Other rules still apply. The bypass suppresses only the redirect: the standard approval pipeline (`tools.approvalMode`, `bash.patterns`, `tools.approval.<tool>`) still runs, so a bypassed command in an always-ask session still prompts. An empty reason (`INTENT=""`, `INTENT="   "`, `# intent:` or `# intent:  `) does not bypass. The default is `false`: no rule bypasses unless explicitly opted in.
+
+```yaml
+bashInterceptor:
+  enabled: true
+  patterns:
+    - pattern: '^\s*cat\s+'
+      tool: read
+      message: "Use the read tool instead."
+      allowIntent: true
+```
+
+```bash
+# Intercepted (no intent marker):
+cat package.json
+# Bypassed (explicit non-empty intent; still subject to approval rules):
+INTENT="need raw bytes" cat package.json
+cat package.json # intent: compare against a saved copy
+# Still intercepted (empty reason):
+INTENT="" cat package.json
+cat package.json # intent:
+```
+
+Because candidates strip both leading env assignments and trailing comments, a plain anchored regex cannot distinguish the marker — `allowIntent` looks at the unstripped original command instead.
+
 The built-in default rules route common operations such as `cat` to `read`, `rg` to `grep`, in-place `sed` to `edit`, shell redirection to `write`, and unmanaged services/watchers to named `bash` service mode. See `DEFAULT_BASH_INTERCEPTOR_RULES` in `packages/coding-agent/src/exec/settings.ts` for the complete list. Project and `--config` overlay `bashInterceptor.patterns` entries are prepended ahead of the global list (or `DEFAULT_BASH_INTERCEPTOR_RULES` when the global config leaves `bashInterceptor.patterns` unset). A global list of only path-scoped entries keeps the built-in rules after its own, so prepending onto it keeps them too.
 
 The Perl rule looks for `-i` in the interpreter's leading switches, including clusters such as `-lpi`. Perl program text, script arguments, and operands after `--` do not count as switches.
