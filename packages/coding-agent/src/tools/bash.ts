@@ -401,7 +401,12 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 				if (inner.valid && inner.single?.expansionFree) {
 					views.push(...approvalExecutionArgvs(inner.single.argv, dialect, depth + 1));
 				}
+			} else if (!seenC && index < current.length) {
+				// `bash path/to/tool args` runs the script file as the executable: keep `*/tool ...` rules in force.
+				views.push(...approvalExecutionArgvs(current.slice(index), dialect, depth + 1));
 			}
+		} else if ((name === "source" || name === ".") && current.length > 1) {
+			views.push(...approvalExecutionArgvs(current.slice(1), dialect, depth + 1));
 		}
 		return views;
 	}

@@ -793,6 +793,47 @@ describe("bash.patterns executable matching", () => {
 		]);
 	});
 
+	it.each([
+		"bash bin/ghx run work -- api -X DELETE repos/o/r",
+		"sh ./bin/ghx run work -- pr view 1",
+		"zsh /opt/bin/ghx run work -- pr view 1",
+		"bash -x bin/ghx run work -- pr view 1",
+		"bash -o pipefail bin/ghx run work -- pr view 1",
+		"bash -- bin/ghx run work -- pr view 1",
+		"source bin/ghx run work -- pr view 1",
+		". bin/ghx run work -- pr view 1",
+		"/bin/bash -c 'bash bin/ghx run work -- pr view 1'",
+		"echo hi && bash bin/ghx run work -- pr view 1",
+	])("keeps */tool rules when a shell runs the tool as a script file: %s", command => {
+		const overrides = compound(["echo *", "allow"], ["*/ghx run *", "prompt"], ["*", "allow"]);
+		expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+	});
+
+	it.each([true, false])(
+		"prompts for a destructive gh api clause chained after an allowed gh command (compound %p)",
+		allowCompound => {
+			const overrides = {
+				"bash.allowCompoundCommands": allowCompound,
+				...patterns(
+					["gh pr create*", "allow"],
+					["gh api -X*", "prompt"],
+					["gh api * -X*", "prompt"],
+					["gh api --method*", "prompt"],
+					["*", "allow"],
+				),
+			};
+			for (const command of [
+				"gh pr create --title x --body y && gh api -X DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title 'a && b' --body y && gh api --method DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title x --body y && gh api repos/o/r/git/refs/heads/x -X DELETE",
+				"gh pr create --title x --body y; gh api -X DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title x --body y && bash -c 'gh api -X DELETE repos/o/r'",
+			]) {
+				expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+			}
+		},
+	);
+
 	it("does not prompt on shell options in quoted prose", () => {
 		expect(bashApproval('echo "run bash -c -- git push later"', patterns(["git push*", "prompt"]))).toBe("exec");
 		expect(bashApproval('echo "run bash -o pipefail -c git push"', patterns(["git push*", "prompt"]))).toBe("exec");
