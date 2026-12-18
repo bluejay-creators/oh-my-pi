@@ -109,8 +109,22 @@ describe("bash gate for tool-command lines", () => {
 		}
 		// The same text run as a shell command stays gated.
 		expect(bashApproval("git reset --hard", settings)).toMatchObject({ policy: "deny" });
-		expect(bashApproval(`echo hi && ${COMMENT_TOOL} body="git reset --hard"`, settings)).toMatchObject({
-			policy: "deny",
+		expect(bashApproval("git reset --hard && echo done", settings)).toMatchObject({ policy: "deny" });
+	});
+
+	it("exempts each literal tool command in an && chain without exempting real shell commands", () => {
+		const settings = { "bash.patterns": [{ match: "*git push*", approval: "prompt" }] };
+		for (const command of [
+			`${COMMENT_TOOL} body="please git push --force" && ${ISSUE_TOOL} title=bug`,
+			`${COMMENT_TOOL} body="please git push --force" && echo done`,
+		]) {
+			expect(bashApproval(command, settings)).toBe("exec");
+		}
+		expect(bashApproval(`${COMMENT_TOOL} body="please git push --force" && git push origin main`, settings)).toEqual({
+			tier: "exec",
+			override: true,
+			policy: "prompt",
+			reason: "Prompt required by bash pattern: *git push*",
 		});
 	});
 
@@ -128,6 +142,15 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} ~/note.txt`,
 			`${COMMENT_TOOL} =ls`,
 		]);
+	});
+
+	it("keeps the shell gate for non-literal tool commands embedded in an && chain", () => {
+		for (const command of [
+			`${COMMENT_TOOL} --body @note title="git push --force" && ${ISSUE_TOOL} title=bug`,
+			`${COMMENT_TOOL} body="git push" extra && ${ISSUE_TOOL} title=bug`,
+		]) {
+			expect(bashApproval(command)).toBe("exec");
+		}
 	});
 
 	it("keeps the shell's gate for arguments that do not fit the tool's schema", () => {

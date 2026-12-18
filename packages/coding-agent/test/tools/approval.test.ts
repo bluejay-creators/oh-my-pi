@@ -597,6 +597,85 @@ describe("bash.patterns", () => {
 	});
 });
 
+describe("bash.patterns executable matching", () => {
+	it.each([
+		['echo "run gh pr merge later"', "gh pr merge*", "literal repeated spaces in prose"],
+		["mytool send 'please git push --force'", "git push --force*", "a dangerous command in quoted data"],
+		[
+			"tool update item-1 --set-metadata 'worktree/mytool notes --danger flag'",
+			"*/mytool *--danger*",
+			"a path and flag in a data argument",
+		],
+	])("does not treat %s as the executable named by the rule", (command, match, _reason) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toBe("exec");
+	});
+
+	it.each([
+		"/nix/store/example/bin/mytool --danger",
+		"./mytool --danger",
+		"FOO=1 ./mytool --danger",
+		"env FOO=1 /usr/bin/mytool --danger",
+		"timeout 10 /usr/bin/mytool --danger",
+		"sudo /usr/bin/mytool --danger",
+		"nohup /usr/bin/mytool --danger",
+		"time /usr/bin/mytool --danger",
+		"command /usr/bin/mytool --danger",
+		"xargs /usr/bin/mytool --danger",
+		"bash -c '/usr/bin/mytool --danger'",
+		"sh -c '/usr/bin/mytool --danger'",
+	])("matches the real executable through a path, assignment, or wrapper: %s", command => {
+		expect(bashApproval(command, patterns(["*/mytool *--danger*", "prompt"]))).toEqual(
+			prompted("*/mytool *--danger*"),
+		);
+	});
+
+	it("scopes quoted prose and finds the real invocation in the same compound line", () => {
+		const overrides = patterns(["gh pr merge*", "prompt"]);
+		expect(bashApproval('echo start; mytool send "please gh pr merge later"', overrides)).toBe("exec");
+		expect(bashApproval('echo start && mytool send "please gh pr merge later" && gh pr merge 3', overrides)).toEqual(
+			prompted("gh pr merge*"),
+		);
+	});
+
+	it.each([
+		["echo before && mytool --danger", "prompt"],
+		["echo before && mytool --danger", "deny"],
+		["mytool --danger && echo after", "prompt"],
+		["mytool --danger ; echo after", "deny"],
+		["echo before ; mytool --danger", "prompt"],
+		["mytool --danger | tee /tmp/output", "deny"],
+		["echo before | mytool --danger", "prompt"],
+	] satisfies [string, Policy][])("keeps restrictions effective for compound command %s", (command, approval) => {
+		expect(bashApproval(command, patterns(["mytool *--danger*", approval]))).toMatchObject({
+			policy: approval,
+		});
+	});
+
+	it("does not reorder restrictions within an executable's arguments", () => {
+		const overrides = patterns(["mytool *--danger*", "prompt"], ["mytool *", "deny"]);
+		expect(bashApproval("echo note && mytool --danger", overrides)).toEqual(prompted("mytool *--danger*"));
+		expect(bashApproval("echo note && mytool --safe", overrides)).toEqual(denied("mytool *"));
+		expect(bashApproval('echo "mytool --danger in prose"', overrides)).toBe("exec");
+	});
+
+	it("keeps conservative matching when the parsed command is incomplete", () => {
+		const analyze = spyOn(natives, "analyzeBashApproval").mockReturnValue({
+			valid: false,
+			hasControlChars: false,
+			hasComment: false,
+			restrictionSegments: [],
+			restrictionIncomplete: true,
+		});
+		try {
+			expect(bashApproval('echo "run gh pr merge later"', patterns(["*gh pr merge*", "prompt"]))).toEqual(
+				prompted("*gh pr merge*"),
+			);
+		} finally {
+			analyze.mockRestore();
+		}
+	});
+});
+
 describe("bash reinterpretable flags and quoting", () => {
 	const ALLOW_ALL_BUT_ROOT_RM = patterns(["rm -rf /*", "deny"], ["*", "allow"]);
 
@@ -910,6 +989,24 @@ describe("compound bash approval prompts", () => {
 		expect(promptLines(bash, { command: "echo hi > /tmp/out && git status" })).toEqual(
 			segments("  ? echo hi > /tmp/out (requires approval)", "  ✓ git status (allowed: git status*)"),
 		);
+	});
+
+	it("marks only the segment that matches a prompt rule in a six-segment chain", () => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], ["git *", "allow"], ["gh pr merge*", "prompt"]));
+		const rows = promptLines(promptBash, {
+			command: "echo one && echo two && gh pr merge 3 && echo four && git pull --ff-only && echo six",
+		});
+		expect(rows).toEqual(
+			segments(
+				"  ✓ echo one (allowed: echo *)",
+				"  ✓ echo two (allowed: echo *)",
+				"  ? gh pr merge 3 (prompt: gh pr merge*)",
+				"  ✓ echo four (allowed: echo *)",
+				"  ✓ git pull --ff-only (allowed: git *)",
+				"  ✓ echo six (allowed: echo *)",
+			),
+		);
+		expect(rows.filter(row => row.includes("requires approval"))).toEqual([]);
 	});
 
 	it("covers permitted env assignments and prompts unlisted ones without tainting later segments", () => {
