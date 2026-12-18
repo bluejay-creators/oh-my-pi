@@ -52,22 +52,38 @@ it("omits an unknown approval source instead of claiming a mode prompt", async (
 	let captured: ToolApprovalRequestedEvent | undefined;
 	const broker = new ApprovalBroker({
 		hasHandlers: () => true,
-		emit: async event => { if (event.type === "tool_approval_requested") captured = event; },
+		emit: async event => {
+			if (event.type === "tool_approval_requested") captured = event;
+		},
 		records: () => SessionManager.inMemory(),
 	});
 	const runner = {
-		consumeLoopToolCall: () => false, consumeToolCallEmitted: () => false, runScoped<T>(fn: () => T): T { return fn(); },
-		hasHandlers: () => false, hasUI: () => true, hasSessionApproval: () => false, sessionId: "source-test",
+		consumeLoopToolCall: () => false,
+		consumeToolCallEmitted: () => false,
+		runScoped<T>(fn: () => T): T {
+			return fn();
+		},
+		hasHandlers: () => false,
+		hasUI: () => true,
+		hasSessionApproval: () => false,
+		sessionId: "source-test",
 		approvalBroker: broker,
-		getUIContext: () => ({ approve: async (_prompt: unknown, options?: { signal?: AbortSignal }) => {
-			const pending = Promise.withResolvers<"deny">();
-			options?.signal?.addEventListener("abort", () => pending.resolve("deny"), { once: true });
-			return pending.promise;
-		}, notify: () => {} }),
+		getUIContext: () => ({
+			approve: async (_prompt: unknown, options?: { signal?: AbortSignal }) => {
+				const pending = Promise.withResolvers<"deny">();
+				options?.signal?.addEventListener("abort", () => pending.resolve("deny"), { once: true });
+				return pending.promise;
+			},
+			notify: () => {},
+		}),
 	} as unknown as ExtensionRunner;
 	const tool = makeFakeTool("source-test-tool");
 	tool.approval = () => ({ policy: "prompt", tier: "exec", override: true });
-	const resolver = spyOn(approvals, "resolveApproval").mockReturnValue({ policy: "prompt", tier: "exec", override: false });
+	const resolver = spyOn(approvals, "resolveApproval").mockReturnValue({
+		policy: "prompt",
+		tier: "exec",
+		override: false,
+	});
 	try {
 		const execution = new ExtensionToolWrapper(tool, runner).execute("source-test-call", {});
 		for (let count = 0; !captured && count < 100; count++) await Promise.resolve();

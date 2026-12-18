@@ -306,7 +306,7 @@ describe("intent bypass (allowIntent)", () => {
 		expect(checkBashInterception("cat package.json", tools, [rule]).block).toBe(true);
 	});
 
-	it("bypasses a leading INTENT=\"...\" assignment", () => {
+	it('bypasses a leading INTENT="..." assignment', () => {
 		expect(checkBashInterception('INTENT="read whole file once" cat package.json', tools, [rule]).block).toBe(false);
 	});
 

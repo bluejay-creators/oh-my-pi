@@ -236,8 +236,7 @@ describe("ApprovalBroker", () => {
 		const command = "cd /nonexistent; printf runs-in-session";
 		expect(resolveBashApprovalCwd(command, "/tmp/session")).toBeUndefined();
 		expect(bashApprovalArgs({ command }, "/tmp/session")).toBeUndefined();
-		expect(resolveBashApprovalCwd("cd /nonexistent && printf never-runs", "/tmp/session"))
-			.toBe("/nonexistent");
+		expect(resolveBashApprovalCwd("cd /nonexistent && printf never-runs", "/tmp/session")).toBe("/nonexistent");
 	});
 
 	it("preserves exact approved Bash argv and its digest on remote request and list", async () => {
