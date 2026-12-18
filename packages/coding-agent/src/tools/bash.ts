@@ -2397,9 +2397,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
 		if (!pty && !bridgeTerminalAvailable && autoBgManager && !autoBgManager.atCapacity) {
-		// instead of failing every bash call until a slot frees up.
+			// instead of failing every bash call until a slot frees up.
 			const foregroundWaitMs =
-				this.session.timedPromotion === false || localForeground ? undefined : resolveAutoBackgroundWaitMs(timeoutMs);
+				this.session.timedPromotion === false || localForeground
+					? undefined
+					: resolveAutoBackgroundWaitMs(timeoutMs);
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();

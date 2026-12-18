@@ -954,7 +954,9 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		const localOptions = dialogOptions as ExtensionUIDialogOptions & { readonly [localApprovalOption]?: LocalApprovalOffer };
+		const localOptions = dialogOptions as ExtensionUIDialogOptions & {
+			readonly [localApprovalOption]?: LocalApprovalOffer;
+		};
 		const grant = localOptions[localApprovalOption];
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
@@ -982,7 +984,11 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
-					actions: grant ? [{ id: LOCAL_APPROVAL_ACTION, label: "Approve once" }] : declinable ? DECLINE_ACTIONS : undefined,
+					actions: grant
+						? [{ id: LOCAL_APPROVAL_ACTION, label: "Approve once" }]
+						: declinable
+							? DECLINE_ACTIONS
+							: undefined,
 					approveOnce: grant?.approve,
 					strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 				},
@@ -992,7 +998,15 @@ export class ExtensionUiController {
 			const unmount = this.#mountAsk(
 				() =>
 					HtmlFormDialog({
-						approval: grant ? { command: grant.command, cwd: grant.cwd, effectiveTimeout: grant.effectiveTimeout, timeout: grant.timeout, pty: grant.pty } : undefined,
+						approval: grant
+							? {
+									command: grant.command,
+									cwd: grant.cwd,
+									effectiveTimeout: grant.effectiveTimeout,
+									timeout: grant.timeout,
+									pty: grant.pty,
+								}
+							: undefined,
 						model,
 						media,
 						now: askClock(timeout),

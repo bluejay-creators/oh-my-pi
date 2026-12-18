@@ -51,7 +51,12 @@ export type HtmlFormLook = {
 	readonly remaining?: number;
 	/** The terminal's cursor marks the caret (`showHardwareCursor`): editors draw none of their own. */
 	readonly terminalCursor?: boolean;
-	readonly approval?: { readonly command: string; readonly cwd: string; readonly timeout?: number; readonly pty?: boolean };
+	readonly approval?: {
+		readonly command: string;
+		readonly cwd: string;
+		readonly timeout?: number;
+		readonly pty?: boolean;
+	};
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -162,7 +167,12 @@ function clip(row: string, width: number): string {
 
 /** Distinct host-owned warning; the command cannot write its own roles, controls or direction. */
 export function approvalTerminalText(operation: NonNullable<HtmlFormLook["approval"]>): string {
-	const timeout = operation.timeout === undefined ? "default (300 s)" : operation.timeout === 0 ? "0 (disabled)" : `${operation.timeout} s`;
+	const timeout =
+		operation.timeout === undefined
+			? "default (300 s)"
+			: operation.timeout === 0
+				? "0 (disabled)"
+				: `${operation.timeout} s`;
 	return `HOST APPROVAL · one Bash only — Did you request it? No command has run.\n${operation.command}\ntimeout: ${timeout} · pty: ${operation.pty ?? false} · foreground: yes · cwd: ${operation.cwd}`;
 }
 

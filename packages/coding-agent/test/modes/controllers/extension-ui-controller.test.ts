@@ -1,5 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
-import { localApprovalAborted, localApprovalOption, type LocalApprovalDialogOptions, type LocalApprovalOffer } from "../../../src/tools/local-approval";
+import {
+	localApprovalAborted,
+	localApprovalOption,
+	type LocalApprovalDialogOptions,
+	type LocalApprovalOffer,
+} from "../../../src/tools/local-approval";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";

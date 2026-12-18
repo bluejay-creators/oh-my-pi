@@ -266,7 +266,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// Directly scheduled work advances the one-use ask-to-Bash transition before its execution gates run.
 		context?.approvalBroker?.locals.hold(context);
-		this.runner.approvalBroker.locals.hold(context);
+		this.runner.approvalBroker?.locals.hold(context);
 		const secrets = context?.toolSecrets;
 		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
 		try {
@@ -526,7 +526,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 		const argsRewritten = effectiveParams !== params;
-		const localForward = this.tool.name === "bash" && directlyScheduled(context, toolCallId, this.tool.customWireName ?? this.tool.name);
+		const localForward =
+			this.tool.name === "bash" &&
+			directlyScheduled(context, toolCallId, this.tool.customWireName ?? this.tool.name);
 
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
@@ -573,8 +575,19 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						preauthorized:
 							localForward && hasUI
 								? this.runner.takeLocalApproval(
-										this.runner.localApprovalTarget(toolCallId, this.tool, privateParams, context, approvalSettings, resolved,
-											pendingSafetyChecks.length > 0, privateApproval, acpBypass, argsRewritten), context,
+										this.runner.localApprovalTarget(
+											toolCallId,
+											this.tool,
+											privateParams,
+											context,
+											approvalSettings,
+											resolved,
+											pendingSafetyChecks.length > 0,
+											privateApproval,
+											acpBypass,
+											argsRewritten,
+										),
+										context,
 									)
 								: false,
 						...(secrets && { sanitizeText: secrets.sanitizeText }),

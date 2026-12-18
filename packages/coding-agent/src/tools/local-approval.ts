@@ -70,7 +70,7 @@ export interface LocalTurnSignature {
 /** Exact visible source: no unprintable/default-ignorable code point can hide shell input. */
 // U+E000-E0FF is NOT written `\uE0000-\uE0FF`: the latter spans ASCII too.
 const UNSAFE_PREVIEW_CONTENT =
-	/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Cf}\p{Cs}\u034F\u115F-\u1160\u17B4-\u17B5\u180B-\u180F\u2028\u3164\uFFA0\uFFF8\uFFF9\uFFFB\uFE00-\uFE0F\uE000-\uF8FF\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
+	/[\u0000-\u0008\u000B\u000C\u000D\u000E-\u001F\u007F-\u009F\p{Cf}\p{Cs}\u034F\u115F-\u1160\u17B4-\u17B5\u180B-\u180F\u2028\u3164\uFFA0\uFFF8\uFFF9\uFFFB\uFE00-\uFE0F\uE000-\uF8FF\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
 export const LOCAL_APPROVAL_MAX_COMMAND_BYTES = 16_384;
 export function isDirectlyVisibleCommand(command: string): boolean {
 	return (
@@ -208,7 +208,7 @@ export class LocalApprovalStore {
 		};
 		const effectiveTimeout = effectiveBashTimeout(operation.timeout, cfgToolsMaxTimeout.get(owner.settings));
 		const offer: LocalApprovalOffer = { ...operation, effectiveTimeout, approve: () => this.#approve(ticket, offer) };
-		this.#failedOffer = offer;
+		this.#failedOffer = undefined;
 		const listener: Parameters<typeof subscribe>[0] = event => {
 			if (event.type === "agent_start") {
 				this.#failedOffer = offer;
@@ -233,11 +233,11 @@ export class LocalApprovalStore {
 		};
 		const unsubscribe = subscribe.call(session, listener);
 		if (typeof unsubscribe !== "function") return;
-		this.#failedOffer = undefined;
 		if (this.#failedOffer === offer) {
 			unsubscribe();
 			return;
 		}
+		this.#failedOffer = undefined;
 		this.#dialog = { offer, ticket, unsubscribe };
 		(options as LocalApprovalDialogOptions)[localApprovalOption] = offer;
 	}

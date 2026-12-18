@@ -16,10 +16,19 @@ const DB_FORM = `<form>
 
 const ONE_FIELD = `<form><label>Answer <input name="answer"></label></form>`;
 
-function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: DialogVim, options?: ConstructorParameters<typeof HtmlFormModel>[2]) {
+function dialog(
+	html: string,
+	callbacks: Partial<HtmlFormCallbacks> = {},
+	vim?: DialogVim,
+	options?: ConstructorParameters<typeof HtmlFormModel>[2],
+) {
 	const onSubmit = vi.fn<(result: HtmlFormResult) => void>();
 	const onCancel = vi.fn();
-	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit, onCancel, ...callbacks }, { ...(vim ? { vim } : {}), ...options });
+	const model = new HtmlFormModel(
+		parseHtmlForm(html),
+		{ onSubmit, onCancel, ...callbacks },
+		{ ...(vim ? { vim } : {}), ...options },
+	);
 	/** Press keys by id (`enter`, `ctrl+v`), or type each character of a `"text"`. */
 	const press = (...keys: string[]): void => {
 		for (const key of keys) {
@@ -30,7 +39,11 @@ function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: 
 	return { model, press, onSubmit, onCancel };
 }
 
-function clipboardDialog(html = ONE_FIELD, callbacks: Partial<HtmlFormCallbacks> = {}, options?: ConstructorParameters<typeof HtmlFormModel>[2]) {
+function clipboardDialog(
+	html = ONE_FIELD,
+	callbacks: Partial<HtmlFormCallbacks> = {},
+	options?: ConstructorParameters<typeof HtmlFormModel>[2],
+) {
 	const reads: PromiseWithResolvers<boolean>[] = [];
 	const onPasteClipboard = vi.fn(() => {
 		const read = Promise.withResolvers<boolean>();
@@ -92,13 +105,25 @@ describe("html form model", () => {
 			const approveOnce = vi.fn();
 			const onAction = vi.fn();
 			const onSubmit = vi.fn();
-			const model = new HtmlFormModel(parseHtmlForm(DB_FORM), { onSubmit, onCancel: vi.fn(), onAction }, {
-				actions: [{ id: "approve-once", label: "Approve once" }],
+			const model = new HtmlFormModel(
+				parseHtmlForm(DB_FORM),
+				{ onSubmit, onCancel: vi.fn(), onAction },
+				{
+					actions: [{ id: "approve-once", label: "Approve once" }],
+					approveOnce,
+					strictKeys,
+					now: () => timestamp,
+				},
+			);
+			return {
+				model,
 				approveOnce,
-				strictKeys,
-				now: () => timestamp,
-			});
-			return { model, approveOnce, onAction, onSubmit, arm() { timestamp += 500; } };
+				onAction,
+				onSubmit,
+				arm() {
+					timestamp += 500;
+				},
+			};
 		};
 		it("Approve once submits after the shared 500 ms arm, once through keyboard or pointer", () => {
 			const keyboard = approved();

@@ -537,6 +537,8 @@ describe("LocalApprovalStore isolation", () => {
 			"echo \u200Ballowed",
 			"echo\u00A0allowed",
 			"echo\u202Fallowed",
+			"printf allowed\roverwritten",
+			"printf allowed\r\noverwritten",
 			"echo \u001Ballowed",
 			"echo \u034Fallowed",
 			"echo \uFE0Fallowed",
@@ -622,6 +624,58 @@ describe("LocalApprovalStore isolation", () => {
 			store.form(dialog, PROPOSAL, owner, directContext("ask-1", 1, "ask", undefined, manager));
 			expect(dialog[localApprovalOption]).toBeUndefined();
 		}
+		const emptyHistory: OfferOptions = {};
+		const live = lifecycle();
+		const emptyManager = SessionManager.inMemory(session.cwd);
+		store.form(
+			emptyHistory,
+			PROPOSAL,
+			{ ...session, sessionManager: emptyManager, getAgentSession: () => live.handle },
+			directContext("ask-1", 1, "ask", undefined, emptyManager),
+		);
+		expect(emptyHistory[localApprovalOption]).toBeUndefined();
+		expect(live.count()).toBe(0);
+	});
+
+	it("invalidates a pending approval when the conversation boundary moved", () => {
+		const live = lifecycle();
+		const manager = SessionManager.inMemory(session.cwd);
+		const owner = {
+			...session,
+			sessionManager: manager,
+			getAgentSession: () => live.handle,
+		};
+		manager.appendMessage(assistantMessage());
+		const store = new LocalApprovalStore();
+		store.attach(() => true);
+		const dialog: OfferOptions = {};
+		store.form(dialog, PROPOSAL, owner, directContext("ask-1", 1, "ask", undefined, manager));
+		manager.appendMessage(assistantMessage());
+		dialog[localApprovalOption]?.approve();
+		expect(live.count()).toBe(0);
+	});
+
+	it("does not expose an offer if the session invalidates it during subscription", () => {
+		const manager = SessionManager.inMemory(session.cwd);
+		let unsubscribed = 0;
+		const owner = {
+			...session,
+			sessionManager: manager,
+			getAgentSession: () =>
+				({
+					subscribe: (listener: Listener) => {
+						listener({ type: "agent_start" });
+						return () => unsubscribed++;
+					},
+				}) as unknown as AgentSessionHandle,
+		};
+		manager.appendMessage(assistantMessage());
+		const store = new LocalApprovalStore();
+		store.attach(() => true);
+		const dialog: OfferOptions = {};
+		store.form(dialog, PROPOSAL, owner, directContext("ask-1", 1, "ask", undefined, manager));
+		expect(dialog[localApprovalOption]).toBeUndefined();
+		expect(unsubscribed).toBe(1);
 	});
 
 	it("invalidates on real session events and intervening model turns", () => {
@@ -709,12 +763,20 @@ describe("LocalApprovalStore isolation", () => {
 		for (const args of [
 			{ ...PROPOSAL, command: ">hallucinated", async: true },
 			{ command: "echo allowed", timeout: 0, pty: "false" },
+			{ command: "echo allowed", timeout: -1, pty: false },
+			{ command: "echo allowed", timeout: Number.POSITIVE_INFINITY, pty: false },
+			{ command: "echo allowed", timeout: "30", pty: false },
 			{ command: "echo allowed", cwd: session.cwd, command2: "rm -rf x" },
 		]) {
 			const store = new LocalApprovalStore();
+			const manager = SessionManager.inMemory(session.cwd);
+			manager.appendMessage(assistantMessage());
+			const live = lifecycle();
+			const owner = { ...session, sessionManager: manager, getAgentSession: () => live.handle };
 			store.attach(() => true);
 			const options: OfferOptions = {};
-			store.form(options, args, session, directContext("ask-1"));
+			store.form(options, args, owner, directContext("ask-1", 1, "ask", undefined, manager));
+			expect(live.count()).toBe(0);
 			expect(options[localApprovalOption]).toBeUndefined();
 		}
 		const { store, target } = approvedStore();
