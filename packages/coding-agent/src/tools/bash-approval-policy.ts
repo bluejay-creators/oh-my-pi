@@ -388,6 +388,11 @@ function scanOptionFlags(
 	return false;
 }
 
+/** Index of the actual executable past ordinary launchers, for argv-scoped approval matching. */
+export function executionTargetIndex(argv: readonly string[], globWordIndices?: readonly number[]): number | "reject" {
+	return unwrapLauncherIndex(argv, globWordIndices && new Set(globWordIndices));
+}
+
 function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
 	let offset = 0;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
