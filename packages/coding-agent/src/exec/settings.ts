@@ -11,6 +11,14 @@ export interface BashInterceptorRule {
 	tool: string;
 	message: string;
 	allowSubcommands?: string[];
+	/**
+	 * Opt-in escape hatch. When `true`, this rule does not intercept a command
+	 * whose ORIGINAL text carries an explicit non-empty intent marker:
+	 *   - a leading `INTENT="<reason>"` environment assignment, or
+	 *   - a trailing `# intent: <reason>` comment.
+	 * An empty reason does not bypass. Defaults to `false`.
+	 */
+	allowIntent?: boolean;
 }
 
 export type BashPatternApproval = "allow" | "deny" | "prompt";

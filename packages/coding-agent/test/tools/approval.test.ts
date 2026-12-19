@@ -597,6 +597,308 @@ describe("bash.patterns", () => {
 	});
 });
 
+describe("bash.patterns quote preservation", () => {
+	it.each([
+		['git -C /tmp/r push origin "agents/feature"', 'git -C * push *"*'],
+		["git -C /tmp/r push origin 'agents/feature'", "git -C * push *'*"],
+		['git push origin "agents/feature"', 'git push *"*'],
+		["git push origin 'agents/feature'", "git push *'*"],
+	])("honors quote characters in a pattern against %s", (command, match) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toEqual(prompted(match));
+	});
+
+	it.each([
+		['env FOO=1 git -C /tmp/r push origin "agents/feature"'],
+		['sudo git -C /tmp/r push origin "agents/feature"'],
+		[`bash -c 'git -C /tmp/r push origin "agents/feature"'`],
+	])("honors a quote-bearing pattern through wrappers: %s", command => {
+		const match = 'git -C * push *"*';
+		expect(bashApproval(command, patterns([match, "prompt"]))).toEqual(prompted(match));
+	});
+
+	it.each([
+		["echo 'git -C /tmp/r push origin \"x\"'", 'git -C * push *"*'],
+		["printf '%s' 'git push \"main\"'", 'git push *"*'],
+	])("does not match a quoted command used as data: %s", (command, match) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toBe("exec");
+	});
+
+	it("matches a quoted argument within only its compound segment", () => {
+		const match = 'git -C * push *"*';
+		const overrides = patterns([match, "prompt"], ["echo *", "allow"]);
+		expect(bashApproval('echo ok && git -C /tmp/r push origin "agents/feature" && echo done', overrides)).toEqual(
+			prompted(match),
+		);
+		expect(bashApproval('git -C /tmp/r push origin agents/feature && echo "quoted"', overrides)).toBe("exec");
+	});
+	it("keeps a quote-bearing allow within its own compound segment", () => {
+		const match = 'git -C * push *"*';
+		const overrides = compound([match, "allow"], ["echo *", "allow"]);
+		expect(bashApproval('git -C /tmp/r push origin "agents/feature" && echo done', overrides)).toEqual(ALLOW);
+		expect(bashApproval('git -C /tmp/r push origin agents/feature && echo "quoted"', overrides)).toBe("exec");
+	});
+});
+
+describe("bash.patterns executable matching", () => {
+	it.each([
+		['echo "run gh pr merge later"', "gh pr merge*", "literal repeated spaces in prose"],
+		["mytool send 'please git push --force'", "git push --force*", "a dangerous command in quoted data"],
+		[
+			"tool update item-1 --set-metadata 'worktree/mytool notes --danger flag'",
+			"*/mytool *--danger*",
+			"a path and flag in a data argument",
+		],
+	])("does not treat %s as the executable named by the rule", (command, match, _reason) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toBe("exec");
+	});
+
+	it.each([
+		"/nix/store/example/bin/mytool --danger",
+		"./mytool --danger",
+		"FOO=1 ./mytool --danger",
+		"env FOO=1 /usr/bin/mytool --danger",
+		"timeout 10 /usr/bin/mytool --danger",
+		"sudo /usr/bin/mytool --danger",
+		"nohup /usr/bin/mytool --danger",
+		"time /usr/bin/mytool --danger",
+		"command /usr/bin/mytool --danger",
+		"xargs /usr/bin/mytool --danger",
+		"bash -c '/usr/bin/mytool --danger'",
+		"sh -c '/usr/bin/mytool --danger'",
+	])("matches the real executable through a path, assignment, or wrapper: %s", command => {
+		expect(bashApproval(command, patterns(["*/mytool *--danger*", "prompt"]))).toEqual(
+			prompted("*/mytool *--danger*"),
+		);
+	});
+
+	it("scopes quoted prose and finds the real invocation in the same compound line", () => {
+		const overrides = patterns(["gh pr merge*", "prompt"]);
+		expect(bashApproval('echo start; mytool send "please gh pr merge later"', overrides)).toBe("exec");
+		expect(bashApproval("echo start; gh pr merge 3", overrides)).toEqual(prompted("gh pr merge*"));
+		expect(bashApproval('echo start && mytool send "please gh pr merge later" && gh pr merge 3', overrides)).toEqual(
+			prompted("gh pr merge*"),
+		);
+	});
+
+	it.each([
+		["echo before && mytool --danger", "prompt"],
+		["echo before && mytool --danger", "deny"],
+		["mytool --danger && echo after", "prompt"],
+		["mytool --danger ; echo after", "deny"],
+		["echo before ; mytool --danger", "prompt"],
+		["mytool --danger | tee /tmp/output", "deny"],
+		["echo before | mytool --danger", "prompt"],
+	] satisfies [string, Policy][])("keeps restrictions effective for compound command %s", (command, approval) => {
+		expect(bashApproval(command, patterns(["mytool *--danger*", approval]))).toMatchObject({
+			policy: approval,
+		});
+	});
+
+	it("does not reorder restrictions within an executable's arguments", () => {
+		const overrides = patterns(["mytool *--danger*", "prompt"], ["mytool *", "deny"]);
+		expect(bashApproval("echo note && mytool --danger", overrides)).toEqual(prompted("mytool *--danger*"));
+		expect(bashApproval("echo note && mytool --safe", overrides)).toEqual(denied("mytool *"));
+		expect(bashApproval('echo "mytool --danger in prose"', overrides)).toBe("exec");
+	});
+
+	it.each([
+		["sudo ls", "sudo *", "prompt"],
+		["sudo su", "sudo *", "prompt"],
+		["sudo -E bash", "sudo *", "prompt"],
+		["FOO=1 sudo ls", "sudo *", "prompt"],
+		["sudo -l", "sudo *", "prompt"],
+		["sudo -k ls", "sudo *", "prompt"],
+		["sudo -i", "sudo *", "prompt"],
+		["sudo -s", "sudo *", "prompt"],
+		["sudo --login", "sudo *", "prompt"],
+		["sudo --shell", "sudo *", "prompt"],
+		["sudo -iu root", "sudo *", "prompt"],
+		["sudo -u x -i", "sudo *", "prompt"],
+		["sudo -E -s", "sudo *", "prompt"],
+		["env -S 'ls'", "env *", "prompt"],
+		["timeout 5 ls", "timeout *", "prompt"],
+		["nohup ls", "nohup *", "prompt"],
+		["nice ls", "nice *", "prompt"],
+		["env FOO=1 ls", "env *", "prompt"],
+		["command ls", "command *", "prompt"],
+		["xargs rm", "xargs *", "prompt"],
+		["xargs -0 rm -rf", "xargs *", "prompt"],
+		["bash ./deploy.sh", "bash *", "prompt"],
+		["bash -c 'ls'", "bash *", "prompt"],
+		["zsh -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["dash -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["ksh -c '/usr/bin/mytool --danger'", "*/mytool *--danger*", "prompt"],
+		["sh deploy.sh", "sh *", "prompt"],
+		["sh -c 'ls'", "sh *", "prompt"],
+		["nice sudo ls", "*sudo *", "prompt"],
+		["env sudo ls", "*sudo *", "prompt"],
+		["command sudo ls", "*sudo *", "prompt"],
+		["exec sudo ls", "*sudo *", "prompt"],
+		["sudo -i git push", "*git push*", "prompt"],
+		["sudo -s git push", "*git push*", "prompt"],
+		["env -S 'git push'", "*git push*", "prompt"],
+		["bash -c -- 'git push'", "*git push*", "prompt"],
+		["nohup nohup nohup nohup nohup nohup nohup nohup nohup git push", "*git push*", "prompt"],
+		["eval 'git push'", "*git push*", "prompt"],
+		["watch git push", "*git push*", "prompt"],
+		["parallel git push ::: a", "*git push*", "prompt"],
+		["ssh host git push", "*git push*", "prompt"],
+		["xargs -I {} git push", "*git push*", "prompt"],
+		["sudo -i rm -rf /tmp/x", "*rm -rf*", "deny"],
+		['eval "rm -rf /tmp/x"', "*rm -rf*", "deny"],
+		["git rm -rf x", "*rm -rf*", "deny"],
+		["git commit --no-verify -m x", "*--no-verify*", "prompt"],
+		["git push --force", "*push --force*", "prompt"],
+		["git push", "git*push*", "prompt"],
+		["git push --force", "git*push*", "prompt"],
+		["git -c a=b push --force", "git*push*", "prompt"],
+		["git push", "*push*", "prompt"],
+		["/usr/bin/git push", "*push*", "prompt"],
+		["git -C . push", "*push*", "prompt"],
+		["cat .env", "*.env*", "prompt"],
+		["sudo ls", "sudo*", "prompt"],
+		["sudo -i", "sudo*", "prompt"],
+		["git reset --hard", "*git*reset* --hard*", "deny"],
+	] satisfies [string, string, Policy][])("preserves restrictions for %s with %s", (command, match, policy) => {
+		expect(bashApproval(command, patterns([match, policy], ["*", "allow"]))).toMatchObject({ policy });
+	});
+
+	it.each([
+		["sudo *", "sudo ls"],
+		["timeout *", "timeout 5 ls"],
+		["nohup *", "nohup ls"],
+		["nice *", "nice ls"],
+		["env *", "env FOO=1 ls"],
+		["command *", "command ls"],
+		["xargs *", "xargs ls"],
+		["bash *", "bash ./x.sh"],
+	])("labels the matching clause for %s", (match, segment) => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], [match, "prompt"], ["*", "allow"]));
+		const rows = promptLines(promptBash, { command: `echo hi && ${segment}` });
+		expect(rows).toContain(`  ? ${segment} (prompt: ${match})`);
+	});
+
+	it.each([
+		["*--no-verify*", "git commit --no-verify"],
+		["*push --force*", "git push --force"],
+		["*git push*", "env -S 'git push'"],
+		["bash *", "bash -c 'cd x && git push'"],
+	])("retains per-clause rendering for %s", (match, segment) => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], [match, "prompt"]));
+		const rows = promptLines(promptBash, { command: `echo hi && ${segment}` });
+		expect(rows).toContain("  ✓ echo hi (allowed: echo *)");
+		expect(rows.at(-1)).toStartWith(`  ? ${segment} (`);
+	});
+
+	it.each(["echo hi && bash -c 'git push'", "true && xargs sh -c 'git push'"])(
+		"enforces the compound clause rule its renderer reports: %s",
+		command => {
+			const overrides = compound(["echo *", "allow"], ["true", "allow"], ["git push*", "prompt"]);
+			const promptBash = createBashTool(overrides);
+			expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+			expect(promptLines(promptBash, { command })).toContain(
+				`  ? ${command.split(" && ").at(-1)} (prompt: git push*)`,
+			);
+		},
+	);
+
+	it.each([
+		"echo hi; sh -c 'git push'",
+		"echo hi | bash -c 'git push'",
+		"(bash -c 'git push')",
+		"echo $(bash -c 'git push')",
+	])("enforces inline-shell restrictions outside a whole command: %s", command => {
+		expect(bashApproval(command, patterns(["git push*", "prompt"]))).toMatchObject({ policy: "prompt" });
+	});
+
+	it.each([
+		"bash -c -- 'git push'",
+		"bash -o pipefail -c 'git push'",
+		"bash --norc -c 'git push'",
+		"bash -O extglob -c 'git push'",
+		"bash -lc 'git push'",
+		"bash -e -c 'git push'",
+		"zsh -o x -c 'git push'",
+		"bash -c -x 'git push'",
+		"bash -ce 'git push'",
+		"bash -xc 'git push'",
+	])("enforces and reports inline-shell options: %s", command => {
+		const overrides = compound(["echo *", "allow"], ["bash *", "allow"], ["zsh *", "allow"], ["git push*", "prompt"]);
+		const promptBash = createBashTool(overrides);
+		const compoundCommand = `echo hi && ${command}`;
+		expect(bashApproval(compoundCommand, overrides)).toEqual(prompted("git push*"));
+		expect(promptLines(promptBash, { command: compoundCommand })).toEqual([
+			"Allow tool: bash",
+			"Command:",
+			"  ✓ echo hi (allowed: echo *)",
+			`  ? ${command} (prompt: git push*)`,
+		]);
+	});
+
+	it.each([
+		"bash bin/ghx run work -- api -X DELETE repos/o/r",
+		"sh ./bin/ghx run work -- pr view 1",
+		"zsh /opt/bin/ghx run work -- pr view 1",
+		"bash -x bin/ghx run work -- pr view 1",
+		"bash -o pipefail bin/ghx run work -- pr view 1",
+		"bash -- bin/ghx run work -- pr view 1",
+		"source bin/ghx run work -- pr view 1",
+		". bin/ghx run work -- pr view 1",
+		"/bin/bash -c 'bash bin/ghx run work -- pr view 1'",
+		"echo hi && bash bin/ghx run work -- pr view 1",
+	])("keeps */tool rules when a shell runs the tool as a script file: %s", command => {
+		const overrides = compound(["echo *", "allow"], ["*/ghx run *", "prompt"], ["*", "allow"]);
+		expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+	});
+
+	it.each([true, false])(
+		"prompts for a destructive gh api clause chained after an allowed gh command (compound %p)",
+		allowCompound => {
+			const overrides = {
+				"bash.allowCompoundCommands": allowCompound,
+				...patterns(
+					["gh pr create*", "allow"],
+					["gh api -X*", "prompt"],
+					["gh api * -X*", "prompt"],
+					["gh api --method*", "prompt"],
+					["*", "allow"],
+				),
+			};
+			for (const command of [
+				"gh pr create --title x --body y && gh api -X DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title 'a && b' --body y && gh api --method DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title x --body y && gh api repos/o/r/git/refs/heads/x -X DELETE",
+				"gh pr create --title x --body y; gh api -X DELETE repos/o/r/git/refs/heads/x",
+				"gh pr create --title x --body y && bash -c 'gh api -X DELETE repos/o/r'",
+			]) {
+				expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+			}
+		},
+	);
+
+	it("does not prompt on shell options in quoted prose", () => {
+		expect(bashApproval('echo "run bash -c -- git push later"', patterns(["git push*", "prompt"]))).toBe("exec");
+		expect(bashApproval('echo "run bash -o pipefail -c git push"', patterns(["git push*", "prompt"]))).toBe("exec");
+	});
+
+	it("keeps conservative matching when the parsed command is incomplete", () => {
+		const analyze = spyOn(natives, "analyzeBashApproval").mockReturnValue({
+			valid: false,
+			hasControlChars: false,
+			hasComment: false,
+			restrictionSegments: [],
+			restrictionIncomplete: true,
+		});
+		try {
+			expect(bashApproval('echo "run gh pr merge later"', patterns(["*gh pr merge*", "prompt"]))).toEqual(
+				prompted("*gh pr merge*"),
+			);
+		} finally {
+			analyze.mockRestore();
+		}
+	});
+});
+
 describe("bash reinterpretable flags and quoting", () => {
 	const ALLOW_ALL_BUT_ROOT_RM = patterns(["rm -rf /*", "deny"], ["*", "allow"]);
 
@@ -910,6 +1212,24 @@ describe("compound bash approval prompts", () => {
 		expect(promptLines(bash, { command: "echo hi > /tmp/out && git status" })).toEqual(
 			segments("  ? echo hi > /tmp/out (requires approval)", "  ✓ git status (allowed: git status*)"),
 		);
+	});
+
+	it("marks only the segment that matches a prompt rule in a six-segment chain", () => {
+		const promptBash = createBashTool(compound(["echo *", "allow"], ["git *", "allow"], ["gh pr merge*", "prompt"]));
+		const rows = promptLines(promptBash, {
+			command: "echo one && echo two && gh pr merge 3 && echo four && git pull --ff-only && echo six",
+		});
+		expect(rows).toEqual(
+			segments(
+				"  ✓ echo one (allowed: echo *)",
+				"  ✓ echo two (allowed: echo *)",
+				"  ? gh pr merge 3 (prompt: gh pr merge*)",
+				"  ✓ echo four (allowed: echo *)",
+				"  ✓ git pull --ff-only (allowed: git *)",
+				"  ✓ echo six (allowed: echo *)",
+			),
+		);
+		expect(rows.filter(row => row.includes("requires approval"))).toEqual([]);
 	});
 
 	it("covers permitted env assignments and prompts unlisted ones without tainting later segments", () => {

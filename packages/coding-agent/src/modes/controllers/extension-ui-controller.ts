@@ -432,6 +432,7 @@ export class ExtensionUiController {
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
+			ownMcpLease: async server => this.ctx.mcpManager?.ownLease(server, session.sessionManager.getSessionId()),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),

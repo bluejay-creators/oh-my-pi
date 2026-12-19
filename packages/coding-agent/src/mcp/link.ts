@@ -21,6 +21,7 @@ import {
 	type McpAttachment,
 	type McpEra,
 	type McpHostAccess,
+	type McpOwnedLease,
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
@@ -140,6 +141,8 @@ export class HostLink implements MCPTransport {
 	 */
 	#recovering: number | undefined;
 	#status: McpUpstreamStatus | undefined;
+	#lease: { attached: Attached; leaseId: string; revision: number; key: string } | undefined;
+	#revision = 0;
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
@@ -191,6 +194,36 @@ export class HostLink implements MCPTransport {
 	/** The latest upstream status the host reported, if any. */
 	get status(): McpUpstreamStatus | undefined {
 		return this.#status;
+	}
+
+	/** Non-connecting proof of this attachment's sole use of a running stdio unit. */
+	ownLease(hostSessionId: string): McpOwnedLease | undefined {
+		const attached = this.#attached;
+		const status = this.#status;
+		if (
+			!attached ||
+			this.#spec.transport !== "stdio" ||
+			!status ||
+			status.state !== "running" ||
+			status.pid === undefined ||
+			status.links !== 1
+		)
+			return undefined;
+		const key = `${hostSessionId}:${status.pid}:${status.links}`;
+		if (this.#lease?.attached !== attached) {
+			this.#lease = { attached, leaseId: crypto.randomUUID(), revision: ++this.#revision, key };
+		} else if (this.#lease.key !== key) {
+			this.#lease = { ...this.#lease, revision: ++this.#revision, key };
+		}
+		return {
+			hostSessionId,
+			serverName: this.#name,
+			leaseId: this.#lease.leaseId,
+			childPid: status.pid,
+			tunnelBound: true,
+			exclusive: status.links === 1,
+			custodyRevision: this.#lease.revision,
+		};
 	}
 
 	/**

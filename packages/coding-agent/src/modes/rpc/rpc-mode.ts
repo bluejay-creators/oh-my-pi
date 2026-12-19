@@ -2104,6 +2104,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
 		mode: "rpc",
+		mcpManager: options.mcpManager,
 		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
 		wrapSessionChange: <T extends { cancelled: boolean }>(
 			change: () => Promise<T>,

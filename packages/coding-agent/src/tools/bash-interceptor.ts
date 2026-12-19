@@ -33,7 +33,29 @@ function interceptionCandidates(command: string): string[] {
 	return candidates;
 }
 
-/** Check whether a bash command matches a rule whose suggested tool is available. */
+/** Leading `INTENT="..."` env assignment on the original command text. */
+const LEADING_INTENT_ASSIGNMENT = /^\s*INTENT\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s'"][^\s]*))/;
+/** Trailing `# intent: ...` comment on the original command text. */
+const TRAILING_INTENT_COMMENT = /#\s*intent\s*:\s*(\S[^\r\n]*?)\s*$/;
+
+/**
+ * True when the original command carries an explicit, non-empty intent marker:
+ * a leading `INTENT="<reason>"` assignment or a trailing `# intent: <reason>`
+ * comment. Empty reasons do not count. Only the ORIGINAL text is examined, so
+ * stripping of env assignments or comments on candidates cannot interfere.
+ */
+function hasExplicitIntent(originalCommand: string): boolean {
+	const assign = LEADING_INTENT_ASSIGNMENT.exec(originalCommand);
+	if (assign) {
+		const reason = assign[1] ?? assign[2] ?? assign[3] ?? "";
+		if (reason.trim().length > 0) return true;
+	}
+	return TRAILING_INTENT_COMMENT.test(originalCommand);
+}
+
+/**
+ * Check whether a bash command matches a rule whose suggested tool is available.
+ */
 export function checkBashInterception(
 	command: string,
 	availableTools: string[],
@@ -41,8 +63,15 @@ export function checkBashInterception(
 	originalCommand = command,
 ): InterceptionResult {
 	const candidates = interceptionCandidates(command);
+	// Compute the explicit-intent signal once, only when at least one rule opts in.
+	let intent: boolean | undefined;
+	const intentGranted = (): boolean => {
+		if (intent === undefined) intent = hasExplicitIntent(originalCommand);
+		return intent;
+	};
 	for (const rule of rules) {
 		if (!availableTools.includes(rule.tool)) continue;
+		if (rule.allowIntent === true && intentGranted()) continue;
 		let regex: RegExp;
 		try {
 			regex = new RegExp(rule.pattern, rule.flags ?? "");

@@ -377,6 +377,17 @@ export interface McpAttachment {
 	release(): void;
 }
 
+/** A live stdio attachment held by this session alone, including across other daemon clients. */
+export interface McpOwnedLease {
+	hostSessionId: string;
+	serverName: string;
+	leaseId: string;
+	childPid: number;
+	tunnelBound: true;
+	exclusive: boolean;
+	custodyRevision: number;
+}
+
 /** Where the units live. One implementation fronts the daemon, the other runs them in this process. */
 export interface McpHostAccess {
 	/** True when units are shared with other omp processes. */
