@@ -54,8 +54,10 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import type { LocalApprovalDialogOptions, LocalApprovalOffer } from "../../tools/local-approval";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { LOCAL_APPROVAL_ACTION, localApprovalAborted, localApprovalOption } from "../../tools/local-approval";
 import {
 	cardQuestion,
 	choiceValue,
@@ -953,6 +955,10 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
+		const localOptions = dialogOptions as ExtensionUIDialogOptions & {
+			readonly [localApprovalOption]?: LocalApprovalOffer;
+		};
+		const grant = localOptions[localApprovalOption];
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
@@ -979,7 +985,13 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
-					actions: declinable ? DECLINE_ACTIONS : undefined,
+					actions: grant
+						? [{ id: LOCAL_APPROVAL_ACTION, label: "Approve once" }]
+						: declinable
+							? DECLINE_ACTIONS
+							: undefined,
+					approveOnce: grant?.approve,
+					strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
@@ -987,6 +999,15 @@ export class ExtensionUiController {
 			const unmount = this.#mountAsk(
 				() =>
 					HtmlFormDialog({
+						approval: grant
+							? {
+									command: grant.command,
+									cwd: grant.cwd,
+									effectiveTimeout: grant.effectiveTimeout,
+									timeout: grant.timeout,
+									pty: grant.pty,
+								}
+							: undefined,
 						model,
 						media,
 						now: askClock(timeout),
@@ -1024,7 +1045,8 @@ export class ExtensionUiController {
 					: undefined;
 			return () => {
 				stopImagePaste?.();
-				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
+				// Closed by its signal (a message sent instead, a remote answer or an abort).
+				if (signal?.aborted) (dialogOptions as LocalApprovalDialogOptions | undefined)?.[localApprovalAborted]?.();
 				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
@@ -1076,7 +1098,8 @@ export class ExtensionUiController {
 				() => swipeDeckKeyHints(model),
 			);
 			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				// Closed by its signal: granting is local-only and cannot survive an aborted native deck.
+				if (signal?.aborted) (dialogOptions as LocalApprovalDialogOptions | undefined)?.[localApprovalAborted]?.();
 				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
