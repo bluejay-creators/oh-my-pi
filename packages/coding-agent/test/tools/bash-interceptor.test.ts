@@ -305,6 +305,12 @@ describe("intent bypass (allowIntent)", () => {
 	it("intercepts without an intent marker", () => {
 		expect(checkBashInterception("cat package.json", tools, [rule]).block).toBe(true);
 	});
+	it.each(["false", "yes", 1])("does not bypass for a non-boolean allowIntent value: %p", allowIntent => {
+		const malformedRule = { ...rule, allowIntent } as unknown as BashInterceptorRule;
+		expect(
+			checkBashInterception('INTENT="read whole file once" cat package.json', tools, [malformedRule]).block,
+		).toBe(true);
+	});
 
 	it('bypasses a leading INTENT="..." assignment', () => {
 		expect(checkBashInterception('INTENT="read whole file once" cat package.json', tools, [rule]).block).toBe(false);
