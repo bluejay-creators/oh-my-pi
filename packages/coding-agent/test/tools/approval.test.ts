@@ -617,7 +617,7 @@ describe("bash.patterns quote preservation", () => {
 	});
 
 	it.each([
-		['echo \'git -C /tmp/r push origin "x"\'', 'git -C * push *"*'],
+		["echo 'git -C /tmp/r push origin \"x\"'", 'git -C * push *"*'],
 		["printf '%s' 'git push \"main\"'", 'git push *"*'],
 	])("does not match a quoted command used as data: %s", (command, match) => {
 		expect(bashApproval(command, patterns([match, "prompt"]))).toBe("exec");
