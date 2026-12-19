@@ -71,7 +71,7 @@ export function checkBashInterception(
 	};
 	for (const rule of rules) {
 		if (!availableTools.includes(rule.tool)) continue;
-		if (rule.allowIntent && intentGranted()) continue;
+		if (rule.allowIntent === true && intentGranted()) continue;
 		let regex: RegExp;
 		try {
 			regex = new RegExp(rule.pattern, rule.flags ?? "");
