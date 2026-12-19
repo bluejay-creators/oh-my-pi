@@ -597,6 +597,48 @@ describe("bash.patterns", () => {
 	});
 });
 
+describe("bash.patterns quote preservation", () => {
+	it.each([
+		['git -C /tmp/r push origin "agents/feature"', 'git -C * push *"*'],
+		["git -C /tmp/r push origin 'agents/feature'", "git -C * push *'*"],
+		['git push origin "agents/feature"', 'git push *"*'],
+		["git push origin 'agents/feature'", "git push *'*"],
+	])("honors quote characters in a pattern against %s", (command, match) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toEqual(prompted(match));
+	});
+
+	it.each([
+		['env FOO=1 git -C /tmp/r push origin "agents/feature"'],
+		['sudo git -C /tmp/r push origin "agents/feature"'],
+		[`bash -c 'git -C /tmp/r push origin "agents/feature"'`],
+	])("honors a quote-bearing pattern through wrappers: %s", command => {
+		const match = 'git -C * push *"*';
+		expect(bashApproval(command, patterns([match, "prompt"]))).toEqual(prompted(match));
+	});
+
+	it.each([
+		['echo \'git -C /tmp/r push origin "x"\'', 'git -C * push *"*'],
+		["printf '%s' 'git push \"main\"'", 'git push *"*'],
+	])("does not match a quoted command used as data: %s", (command, match) => {
+		expect(bashApproval(command, patterns([match, "prompt"]))).toBe("exec");
+	});
+
+	it("matches a quoted argument within only its compound segment", () => {
+		const match = 'git -C * push *"*';
+		const overrides = patterns([match, "prompt"], ["echo *", "allow"]);
+		expect(bashApproval('echo ok && git -C /tmp/r push origin "agents/feature" && echo done', overrides)).toEqual(
+			prompted(match),
+		);
+		expect(bashApproval('git -C /tmp/r push origin agents/feature && echo "quoted"', overrides)).toBe("exec");
+	});
+	it("keeps a quote-bearing allow within its own compound segment", () => {
+		const match = 'git -C * push *"*';
+		const overrides = compound([match, "allow"], ["echo *", "allow"]);
+		expect(bashApproval('git -C /tmp/r push origin "agents/feature" && echo done', overrides)).toEqual(ALLOW);
+		expect(bashApproval('git -C /tmp/r push origin agents/feature && echo "quoted"', overrides)).toBe("exec");
+	});
+});
+
 describe("bash.patterns executable matching", () => {
 	it.each([
 		['echo "run gh pr merge later"', "gh pr merge*", "literal repeated spaces in prose"],

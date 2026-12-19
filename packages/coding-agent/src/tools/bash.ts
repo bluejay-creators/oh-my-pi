@@ -342,14 +342,20 @@ function commandSegmentMatchesBashApprovalPattern(
 		!firstToken.includes("=") &&
 		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken));
 	if (hasExecutableToken && analysis?.valid && analysis.single?.expansionFree && dialect) {
-		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect);
+		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect, analysis.single.text);
 	}
 	if (hasExecutableToken && analysis?.valid && analysis.andChain && dialect) {
 		const candidates = analysis.andChain.flatMap(clause =>
-			clause.simple?.expansionFree ? [clause.simple.argv] : [],
+			clause.simple?.expansionFree ? [{ argv: clause.simple.argv, raw: clause.simple.text }] : [],
 		);
-		if (candidates.some(argv => argvScopedBashPatternMatches(pattern, argv, dialect))) return true;
-		return normalizeBashApprovalPattern(command).length > 0 && bashApprovalPatternMatches(pattern, command);
+		if (candidates.some(({ argv, raw }) => argvScopedBashPatternMatches(pattern, argv, dialect, raw))) {
+			return true;
+		}
+		return (
+			!/["']/u.test(pattern) &&
+			normalizeBashApprovalPattern(command).length > 0 &&
+			bashApprovalPatternMatches(pattern, command)
+		);
 	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
@@ -357,24 +363,46 @@ function commandSegmentMatchesBashApprovalPattern(
 	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
 }
 
+interface ApprovalExecutionView {
+	argv: readonly string[];
+	raw: string;
+}
+
 /** Executable views along ordinary wrappers and inline shell scripts, outermost first. */
-function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh", depth = 0): (readonly string[])[] {
+function approvalExecutionViews(
+	argv: readonly string[],
+	dialect: "bash" | "zsh",
+	raw: string,
+	depth = 0,
+): ApprovalExecutionView[] {
 	let firstCommand = 0;
 	while (firstCommand < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[firstCommand]!)) firstCommand++;
 	const current = argv.slice(firstCommand);
-	if (current.length === 0 || depth >= 8) return [current];
+	const rawTokens = raw
+		? lexShellCommand(raw)
+				.filter(token => token.kind === "word")
+				.slice(firstCommand)
+		: [];
+	const rawArgs = (index = 0): string =>
+		rawTokens
+			.slice(index)
+			.map(token => token.raw)
+			.join(" ");
+	if (current.length === 0 || depth >= 8) return [{ argv: current, raw: rawArgs() }];
 	const shellName = current[0]?.split("/").pop()?.toLowerCase();
 	const inlineShell =
 		shellName === "sh" || shellName === "bash" || shellName === "zsh" || shellName === "dash" || shellName === "ksh";
 	const offset = inlineShell ? 0 : executionTargetIndex(current);
-	if (offset === "reject") return [current];
-	const views: (readonly string[])[] = [current];
+	if (offset === "reject") return [{ argv: current, raw: rawArgs() }];
+	const views: ApprovalExecutionView[] = [{ argv: current, raw: rawArgs() }];
 	if (offset === 0) {
 		const name = current[0]!.split("/").pop()!.toLowerCase();
 		if (name === "xargs") {
 			let index = 1;
 			while (index < current.length && current[index]!.startsWith("-")) index++;
-			if (index < current.length) views.push(...approvalExecutionArgvs(current.slice(index), dialect, depth + 1));
+			if (index < current.length) {
+				views.push(...approvalExecutionViews(current.slice(index), dialect, rawArgs(index), depth + 1));
+			}
 		} else if (inlineShell) {
 			let seenC = false;
 			let index = 1;
@@ -399,25 +427,35 @@ function approvalExecutionArgvs(argv: readonly string[], dialect: "bash" | "zsh"
 			if (scriptIndex > 0 && scriptIndex < current.length) {
 				const inner = analyzeBashApproval(current[scriptIndex]!, dialect);
 				if (inner.valid && inner.single?.expansionFree) {
-					views.push(...approvalExecutionArgvs(inner.single.argv, dialect, depth + 1));
+					views.push(...approvalExecutionViews(inner.single.argv, dialect, current[scriptIndex]!, depth + 1));
 				}
 			} else if (!seenC && index < current.length) {
 				// `bash path/to/tool args` runs the script file as the executable: keep `*/tool ...` rules in force.
-				views.push(...approvalExecutionArgvs(current.slice(index), dialect, depth + 1));
+				views.push(...approvalExecutionViews(current.slice(index), dialect, rawArgs(index), depth + 1));
 			}
 		} else if ((name === "source" || name === ".") && current.length > 1) {
-			views.push(...approvalExecutionArgvs(current.slice(1), dialect, depth + 1));
+			views.push(...approvalExecutionViews(current.slice(1), dialect, rawArgs(1), depth + 1));
 		}
 		return views;
 	}
-	if (offset < current.length) views.push(...approvalExecutionArgvs(current.slice(offset), dialect, depth + 1));
+	if (offset < current.length) {
+		views.push(...approvalExecutionViews(current.slice(offset), dialect, rawArgs(offset), depth + 1));
+	}
 	return views;
 }
 
 /** Match from executable position on contiguous argv words, never from a later quoted data argument. */
-function argvScopedBashPatternMatches(pattern: string, argv: readonly string[], dialect: "bash" | "zsh"): boolean {
-	const views = approvalExecutionArgvs(argv, dialect, 1);
-	return views.some(unwrapped => argvViewBashPatternMatches(pattern, unwrapped));
+function argvScopedBashPatternMatches(
+	pattern: string,
+	argv: readonly string[],
+	dialect: "bash" | "zsh",
+	raw: string,
+): boolean {
+	const hasQuotes = /["']/u.test(pattern);
+	const views = approvalExecutionViews(argv, dialect, hasQuotes ? raw : "", 1);
+	return views.some(
+		view => argvViewBashPatternMatches(pattern, view.argv) || commandMatchesBashApprovalPattern(view.raw, pattern),
+	);
 }
 
 function argvViewBashPatternMatches(pattern: string, unwrapped: readonly string[]): boolean {
