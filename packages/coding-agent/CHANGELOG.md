@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Bash now refuses `kill`, `pkill` and `killall` in every approval mode, `yolo` included, when the command does not state its targets: substitutions, variables, globs, `xargs kill`, PID 0, negative PIDs and broad name matches. Literal PIDs, `kill -0`, `kill -l` and `pkill -x <name>` keep ordinary approval.
+
 ### Fixed
 
 - A `!` or `$` command run while the agent is working no longer stays pinned below the input until you type a prompt. It moves into the transcript when the agent's turn pauses or ends, or before a turn started by a message or extension, as when the session is driven by mailbox wakes.

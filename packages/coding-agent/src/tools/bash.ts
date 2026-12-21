@@ -111,6 +111,7 @@ import {
 	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
+import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -1303,6 +1304,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `bash.patterns` and critical patterns would only match data. The tool passes its own
 		// approval when it runs; the line itself only reads. Anything more keeps the shell's gate.
 		if (isLiteralToolCommandLine(this.session, command)) return "read";
+		// Before the early exit below, so it also holds in yolo with no `bash.patterns` rules.
+		const signalRule = signalGuardRule(command, () =>
+			bashApprovalDialect(this.session.settings.getShellConfig().shell),
+		);
+		if (signalRule) {
+			return { tier: "exec", override: true, policy: "deny", reason: signalGuardReason(signalRule) };
+		}
 		const { session: policy, authority } = this.#patternPolicies();
 		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
 		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
