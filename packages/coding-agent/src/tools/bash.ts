@@ -544,11 +544,10 @@ function simpleCommandAllowsRule(
 }
 
 /** Find the raw command segment that produced an analyzer's decoded view. */
-function rawRestrictionSegment(command: string, decoded: string): string | undefined {
-	const tokens = lexShellCommand(command);
+function rawRestrictionSegment(tokens: ReturnType<typeof lexShellCommand>, decoded: string): string | undefined {
 	for (let start = 0; start < tokens.length; start++) {
 		if (tokens[start]!.kind !== "word") continue;
-		const words: string[] = [];
+		let offset = 0;
 		for (let end = start; end < tokens.length; end++) {
 			const token = tokens[end]!;
 			if (token.kind === "separator") {
@@ -556,12 +555,17 @@ function rawRestrictionSegment(command: string, decoded: string): string | undef
 				if (token.raw.includes("(")) break;
 				continue;
 			}
-			words.push(token.value);
-			if (words.join(" ") === decoded)
+			// Each decoded word extends the same candidate. A mismatched prefix cannot be
+			// repaired by later words; only materialize the raw spelling on an exact match.
+			if (!decoded.startsWith(token.value, offset)) break;
+			offset += token.value.length;
+			if (offset === decoded.length)
 				return tokens
 					.slice(start, end + 1)
 					.map(token => token.raw)
 					.join("");
+			if (decoded[offset] !== " ") break;
+			offset++;
 		}
 	}
 	return undefined;
@@ -569,17 +573,17 @@ function rawRestrictionSegment(command: string, decoded: string): string | undef
 
 /** Clause argv is authoritative for its quote-decoded restriction segment. */
 function restrictionSegmentAnalysis(
-	command: string,
 	analysis: BashApprovalAnalysis,
 	segment: string,
 	dialect: "bash" | "zsh",
+	rawSegment: (decoded: string) => string | undefined,
 ): BashApprovalAnalysis {
 	if (analysis.single?.text === segment) return analysis;
 	const clause = analysis.andChain?.find(clause => clause.restrictionSegments.includes(segment));
 	if (clause) {
 		return clause.simple?.expansionFree ? analyzeBashApproval(clause.text, dialect) : clauseApprovalAnalysis(clause);
 	}
-	return analyzeBashApproval(rawRestrictionSegment(command, segment) ?? segment, dialect);
+	return analyzeBashApproval(rawSegment(segment) ?? segment, dialect);
 }
 
 function findNonCompoundBashRestrictionRule(
@@ -589,21 +593,27 @@ function findNonCompoundBashRestrictionRule(
 	analysis: BashApprovalAnalysis | null,
 	dialect: "bash" | "zsh" | null,
 ): BashApprovalPatternRule | undefined {
-	const segmentMatch = (segment: string, rule: BashApprovalPatternRule): boolean => {
-		const segmentAnalysis =
-			analysis?.valid && dialect
-				? restrictionSegmentAnalysis(command, analysis, segment, dialect)
-				: dialect
-					? analyzeBashApproval(segment, dialect)
-					: null;
-		return commandSegmentMatchesBashApprovalPattern(
+	let tokens: ReturnType<typeof lexShellCommand> | undefined;
+	let analyzed: Map<string, BashApprovalAnalysis> | undefined;
+	const rawSegment = (segment: string) => rawRestrictionSegment((tokens ??= lexShellCommand(command)), segment);
+	const analyzeSegment = (segment: string): BashApprovalAnalysis | null => {
+		if (!dialect) return null;
+		const cached = analyzed?.get(segment);
+		if (cached) return cached;
+		const result = analysis?.valid
+			? restrictionSegmentAnalysis(analysis, segment, dialect, rawSegment)
+			: analyzeBashApproval(segment, dialect);
+		(analyzed ??= new Map()).set(segment, result);
+		return result;
+	};
+	const segmentMatch = (segment: string, rule: BashApprovalPatternRule): boolean =>
+		commandSegmentMatchesBashApprovalPattern(
 			segment,
 			rule.match,
 			[segment],
-			segmentAnalysis,
+			analyzeSegment(segment),
 			dialect ?? undefined,
 		);
-	};
 	let promptRule: BashApprovalPatternRule | undefined;
 	for (const rule of rules) {
 		if (
