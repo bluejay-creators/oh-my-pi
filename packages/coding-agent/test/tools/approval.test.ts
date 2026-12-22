@@ -631,6 +631,12 @@ describe("bash.patterns quote preservation", () => {
 		);
 		expect(bashApproval('git -C /tmp/r push origin agents/feature && echo "quoted"', overrides)).toBe("exec");
 	});
+	it("keeps quoted whitespace in the matching segment after other commands", () => {
+		const match = 'printf *"two words"*';
+		const overrides = patterns(["echo *", "allow"], [match, "prompt"]);
+		expect(bashApproval('echo ok; printf "%s" "two words"; echo done', overrides)).toEqual(prompted(match));
+		expect(bashApproval(`echo 'printf "%s" "two words"'; printf "%s" value`, overrides)).toBe("exec");
+	});
 	it("keeps a quote-bearing allow within its own compound segment", () => {
 		const match = 'git -C * push *"*';
 		const overrides = compound([match, "allow"], ["echo *", "allow"]);
