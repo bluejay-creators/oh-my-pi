@@ -120,6 +120,22 @@ These explicit chain and segment restrictions are resolved before the existing r
 
 This pattern policy controls approval for the `bash` tool; it is not process or filesystem containment. An approved command retains the shell's ambient filesystem, network, and subprocess access. The `eval` tool also declares the `exec` tier and can spawn a shell via subprocess, so a `bash.patterns` `deny` rule does not apply to the same command run through `eval` — under `yolo`, that `exec` call resolves to `allow`. To gate the shell `eval` can reach, add a `tools.approval.eval` policy (`prompt` or `deny`) alongside `bash.patterns`.
 
+### Signal guard
+
+`bash` denies a `kill`, `pkill` or `killall` whose targets the command does not state. The deny is built in, runs before `bash.patterns`, and holds in every mode, `yolo` included; an `allow` rule or `tools.approval.bash: allow` does not lift it. The reason names the rule:
+
+| Rule | Denied | Ordinary approval |
+| --- | --- | --- |
+| `literal-target` | `kill $(ps …)`, `` kill `…` ``, `kill $PID`, globs, brace ranges, names, `find -exec kill {}` | one or more literal positive PIDs (`kill -s TERM 123 456`), literal job specs (`kill %1`), the last background job written exactly `$!`, `"$!"` or `${!}` |
+| `process-group` | PID `0`, `-1` and any negative PID, with or without `--` or a signal | |
+| `piped-target` | `xargs kill`, `parallel kill` | `xargs kill -0` |
+| `broad-name` | every `pkill` and `killall` except the form on the right | `pkill [-SIGNAL] -x <plain-name>` |
+| `unparsed` | a command the shell parser rejects, or a launcher option it cannot see through (`sudo -s`, `env -S`), that would run one of the three | |
+
+Signal 0 only checks that a process exists, so `kill -0` accepts any target; `kill -l` is not affected. The guard reads every step of a chain, pipeline, group, function or substitution, and looks through absolute paths, `command`/`env`/`sudo`-style launchers, `sh -c`, `eval` and `trap`. Text that only mentions the names (`echo kill`, a commit message, `grep kill`) is not matched.
+
+It guards against accidents and is not a sandbox. It does not see a command an `eval` cell runs (`sh(…)` or a subprocess), a script file, a script a shell reads from standard input (`bash <<'EOF'`, `… | sh`), a remote command (`ssh host '…'`), `su -c`, launchers it does not know (`watch`, `uv run`) or that a variable names (`$SUDO kill …`), another program that signals (`python -c 'os.kill(…)'`, `fuser -k`), an alias, or a name built at run time.
+
 ### Computer safety
 
 The disabled-by-default Eval [`computer` API](./computer-use.md) chooses its tier per call:

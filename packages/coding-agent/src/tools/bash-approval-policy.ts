@@ -83,7 +83,7 @@ const SHELL_STATEFUL_COMMANDS = new Set([
 	"zstyle",
 ]);
 
-const POSIX_SHELLS = new Set([
+export const POSIX_SHELLS = new Set([
 	"sh",
 	"bash",
 	"zsh",
@@ -310,7 +310,7 @@ export function bashApprovalDialect(shell: string | undefined): "bash" | "zsh" |
 	return ZSH_SHELL_RE.test(shell) ? "zsh" : "bash";
 }
 
-function commandBasename(executable: string): string {
+export function commandBasename(executable: string): string {
 	const base = executable.slice(Math.max(executable.lastIndexOf("/"), executable.lastIndexOf("\\")) + 1);
 	return base.replace(/\.exe$/i, "");
 }
