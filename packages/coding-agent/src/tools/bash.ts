@@ -111,6 +111,7 @@ import {
 	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
+import { gitRestrictionSpellings } from "./bash-git-restrictions";
 import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
 	extractLeadingCdTarget,
@@ -329,6 +330,16 @@ function fallbackBashRestrictionSegments(command: string): string[] {
 	return candidates;
 }
 
+/** Whether a pattern's first word names an executable, so the rest is matched against its arguments. */
+function hasExecutablePatternToken(pattern: string): boolean {
+	const firstToken = pattern.split(" ", 1)[0]!;
+	return (
+		pattern.includes(" ") &&
+		!firstToken.includes("=") &&
+		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken))
+	);
+}
+
 // `deny`/`prompt` matching: the rule fires when its glob matches the whole
 // command or any single segment of a compound command.
 function commandSegmentMatchesBashApprovalPattern(
@@ -338,11 +349,7 @@ function commandSegmentMatchesBashApprovalPattern(
 	analysis?: BashApprovalAnalysis | null,
 	dialect?: "bash" | "zsh",
 ): boolean {
-	const firstToken = pattern.split(" ", 1)[0]!;
-	const hasExecutableToken =
-		pattern.includes(" ") &&
-		!firstToken.includes("=") &&
-		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken));
+	const hasExecutableToken = hasExecutablePatternToken(pattern);
 	if (hasExecutableToken && analysis?.valid && analysis.single?.expansionFree && dialect) {
 		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect, analysis.single.text);
 	}
@@ -587,6 +594,53 @@ function restrictionSegmentAnalysis(
 	return analyzeBashApproval(rawSegment(segment) ?? segment, dialect);
 }
 
+/** The decoded words of the command in a restriction segment, given as `raw` source text. */
+function restrictionSegmentWords(raw: string, dialect: "bash" | "zsh" | null): readonly (readonly string[])[] {
+	const analysis = dialect ? analyzeBashApproval(raw, dialect) : null;
+	if (!analysis?.valid) return tokenizeShellSegments(raw);
+	const simple = analysis.single;
+	// A segment that is no simple command (a redirection, say) comes with one for each command in it.
+	if (!simple) return [];
+	// The analyzer leaves a word that holds an expansion raw, quotes included.
+	return simple.expansionFree ? [simple.argv] : tokenizeShellSegments(withoutCommandSubstitutions(simple.text));
+}
+
+/**
+ * The `deny` or `prompt` rule that decides another spelling of a git command in `commands` (see
+ * {@link gitRestrictionSpellings}). The first rule that matches a spelling decides it, and a `deny` on any
+ * of them wins. Only ever adds a restriction, so callers keep a stricter rule they already found.
+ *
+ * `matched` is the `allow` the command itself matched, if any. One that does not match the spelling was
+ * written for the command's own form (`git -C /repo push origin main`), so it stands against a `prompt`.
+ */
+function findGitSpellingRestriction(
+	commands: readonly (readonly string[])[],
+	rules: readonly BashApprovalPatternRule[],
+	dialect: "bash" | "zsh" | undefined,
+	matched?: BashApprovalPatternRule,
+): BashApprovalPatternRule | undefined {
+	const seen = new Set<string>();
+	let promptRule: BashApprovalPatternRule | undefined;
+	let gitRules: BashApprovalPatternRule[] | undefined;
+	for (const command of commands) {
+		for (const { argv } of approvalExecutionViews(command, dialect ?? "bash", "")) {
+			for (const spelling of gitRestrictionSpellings(argv)) {
+				const text = normalizeBashApprovalPattern(spelling.join(" "));
+				if (seen.has(text)) continue;
+				seen.add(text);
+				// Every spelling starts with the word `git`; a rule scoped to another executable cannot match.
+				gitRules ??= rules.filter(({ match }) => match.startsWith("git ") || !hasExecutablePatternToken(match));
+				const rule = gitRules.find(({ match }) => bashApprovalPatternMatches(match, text));
+				if (rule?.approval === "deny") return rule;
+				if (rule?.approval === "prompt" && (!matched || bashApprovalPatternMatches(matched.match, text))) {
+					promptRule ??= rule;
+				}
+			}
+		}
+	}
+	return promptRule;
+}
+
 function findNonCompoundBashRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
@@ -631,7 +685,15 @@ function findNonCompoundBashRestrictionRule(
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
 	}
-	return promptRule;
+	const gitRule = findGitSpellingRestriction(
+		segments
+			.filter(segment => segment.includes("git"))
+			.flatMap(segment => restrictionSegmentWords((analysis?.valid && rawSegment(segment)) || segment, dialect)),
+		// As for the segments above, an `allow` does not lift a restriction here.
+		rules.filter(rule => rule.approval !== "allow"),
+		dialect ?? undefined,
+	);
+	return gitRule?.approval === "deny" ? gitRule : (promptRule ?? gitRule);
 }
 
 function matchAllowOrRestrictionRule(
@@ -643,11 +705,21 @@ function matchAllowOrRestrictionRule(
 	analysis?: BashApprovalAnalysis | null,
 	dialect?: "bash" | "zsh",
 ): BashApprovalPatternRule | undefined {
-	return rules.find(rule =>
+	const index = rules.findIndex(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
 			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
 	);
+	const matched = index < 0 ? undefined : rules[index];
+	if (matched?.approval === "deny") return matched;
+	// The first matching rule decides, so only a restriction listed before it can still apply.
+	const restriction = findGitSpellingRestriction(
+		simple ? [simple.argv] : tokenizeShellSegments(command),
+		index < 0 ? rules : rules.slice(0, index),
+		dialect,
+		matched?.approval === "allow" ? matched : undefined,
+	);
+	return restriction?.approval === "deny" || matched?.approval !== "prompt" ? (restriction ?? matched) : matched;
 }
 
 /** A character that can start an expansion the analyzer leaves raw in its segments. */
