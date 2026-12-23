@@ -896,18 +896,21 @@ function clauseApprovalAnalysis(clause: ApprovalAndClause): BashApprovalAnalysis
  * How much text a command may give the rules to judge. Each segment is matched on its own, and one inside
  * nested substitutions repeats the text of those inside it, so a short command can still hold very much.
  * This is about a second of work, during which the terminal does not respond; ordinary commands, scripts
- * in here-documents included, stay far below it.
+ * in here-documents included, stay far below it. Above it a command always needs approval.
  */
 const MAX_JUDGED_TEXT = 4_000_000;
 /** What judging one more segment costs, in characters of text. */
 const SEGMENT_TEXT_COST = 250;
 
-/** Whether judging the command would take too long. It then needs approval, whatever the rules say. */
-function isTooLongToJudge(
+/** Up to this many times {@link MAX_JUDGED_TEXT}, a command is still held against the `deny` rules alone. */
+const DENY_ONLY_FACTOR = 2;
+
+/** How much text the rules have to judge, in units of {@link MAX_JUDGED_TEXT}; above 1 is too long. */
+function judgedLoad(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	extraSegments: readonly string[] = [],
-): boolean {
+): number {
 	const segments = new Set(extraSegments);
 	for (const segment of analysis?.valid ? analysis.restrictionSegments : []) segments.add(segment);
 	// Without a complete parse the tokenizer's segments are judged too.
@@ -916,7 +919,7 @@ function isTooLongToJudge(
 	}
 	let text = command.length;
 	for (const segment of segments) text += segment.length + SEGMENT_TEXT_COST;
-	return text > MAX_JUDGED_TEXT;
+	return text / MAX_JUDGED_TEXT;
 }
 
 function resolveClauseRule(
@@ -1455,10 +1458,27 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			compoundSegments && analysis?.andChain
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
-		if (
-			policy.rules.length + authority.rules.length > 0 &&
-			isTooLongToJudge(patternCommand, analysis, extraRestrictionSegments)
-		) {
+		const load =
+			policy.rules.length + authority.rules.length > 0
+				? judgedLoad(patternCommand, analysis, extraRestrictionSegments)
+				: 0;
+		if (load > 1) {
+			// Nobody can see in a command this long that a rule forbids one of its steps, so that stays a refusal.
+			const refusal = (why: string) =>
+				({ tier: "exec", override: true, policy: "deny", reason: `Too long to check${why}; split it` }) as const;
+			if (load > DENY_ONLY_FACTOR) return refusal("");
+			for (const { rules, allowedEnvVars } of new Set([authority, policy])) {
+				const forbidden = resolveBashPatternDecision(
+					patternCommand,
+					analysis,
+					dialect,
+					extraRestrictionSegments,
+					compoundClauses,
+					rules.filter(rule => rule.approval === "deny"),
+					allowedEnvVars,
+				);
+				if (forbidden.kind === "deny") return refusal(`, and a step matches bash pattern: ${forbidden.rule.match}`);
+			}
 			return {
 				tier: "exec",
 				override: true,
@@ -1564,7 +1584,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!dialect) return null;
 		const analysis = analyzeBashApproval(command, dialect);
 		if (!analysis.valid || analysis.hasControlChars || analysis.hasComment || !analysis.andChain) return null;
-		if (isTooLongToJudge(command, analysis)) return null;
+		if (judgedLoad(command, analysis) > 1) return null;
 		const clauses = analysis.andChain;
 		const { session: policy, authority } = this.#patternPolicies();
 		const clauseRestrictions = clauses.map(clause =>

@@ -105,8 +105,8 @@ describe("bash approval time", () => {
 	});
 
 	it.each([
-		["steps", lines(40_000, i => `echo ${i}`)],
-		["steps in a line that does not parse", `${lines(40_000, i => `echo ${i}`)}\n( (`],
+		["steps", lines(25_000, i => `echo ${i}`)],
+		["steps in a line that does not parse", `${lines(25_000, i => `echo ${i}`)}\n( (`],
 	])("asks, whatever the rules say, when there are too many %s", (_name, command) => {
 		expect(decideInTime(command)).toBe("prompt");
 		const tool = bashTool([{ match: "*", approval: "allow" }], true);
@@ -114,6 +114,26 @@ describe("bash approval time", () => {
 			policy: "prompt",
 			reason: "Too long to check against the bash patterns",
 		});
+	});
+
+	it("refuses a command that is too long and has a step a rule forbids", () => {
+		const rules = [
+			{ match: "forbidden *", approval: "deny" },
+			{ match: "*", approval: "allow" },
+		];
+		const command = lines(16_500, i => `echo ${i}`);
+		for (const step of ["forbidden x", "sudo forbidden x", "cd /x && forbidden 'x'"]) {
+			const decision = resolveApproval(bashTool(rules), { command: `${command}\n${step}` }, "yolo", {});
+			expect(decision).toMatchObject({
+				policy: "deny",
+				reason: "Too long to check, and a step matches bash pattern: forbidden *; split it",
+			});
+		}
+		expect(resolveApproval(bashTool(rules), { command }, "yolo", {}).policy).toBe("prompt");
+	});
+
+	it("refuses a command that is too long even for the deny rules alone", () => {
+		expect(decideInTime(lines(80_000, i => `echo ${i}`))).toBe("deny");
 	});
 });
 
