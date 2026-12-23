@@ -9,6 +9,9 @@ import {
 	type ApprovalAnswerer,
 	ApprovalBroker,
 	type ApprovalRequestSubject,
+	bashApprovalArgs,
+	bashApprovalArgsDigest,
+	resolveBashApprovalCwd,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 
 const prompt = { full: "Allow tool: probe", compact: "Allow tool: probe", session: "Approve probe for this session" };
@@ -227,6 +230,28 @@ describe("ApprovalBroker", () => {
 		expect(await outcome).toEqual({ answer: "session", by: "extension" });
 		expect(dialogSignal?.aborted).toBe(true);
 		expect(ui.notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
+	});
+
+	it("does not attest a semicolon cd whose directory may not hoist", () => {
+		const command = "cd /nonexistent; printf runs-in-session";
+		expect(resolveBashApprovalCwd(command, "/tmp/session")).toBeUndefined();
+		expect(bashApprovalArgs({ command }, "/tmp/session")).toBeUndefined();
+		expect(resolveBashApprovalCwd("cd /nonexistent && printf never-runs", "/tmp/session")).toBe("/nonexistent");
+	});
+
+	it("preserves exact approved Bash argv and its digest on remote request and list", async () => {
+		const broker = newBroker();
+		const { ui, opened, answer } = dialog();
+		const bashArgs = { command: "printf approved\r\nsecond\rline", cwd: "/tmp" };
+		const bashArgsSha256 = bashApprovalArgsDigest(bashArgs);
+		const outcome = broker.request(ui, buildPrompt, {
+			subject: { ...subject("bash"), toolName: "bash", bash_args: bashArgs, bash_args_sha256: bashArgsSha256 },
+			answerable: true,
+		});
+		await opened;
+		expect(broker.list()[0]).toMatchObject({ bash_args: bashArgs, bash_args_sha256: bashArgsSha256 });
+		answer.resolve("deny");
+		expect(await outcome).toEqual({ answer: "deny", by: "local" });
 	});
 
 	it("aborting rejects the request, closes the dialog and turns a late answer away", async () => {

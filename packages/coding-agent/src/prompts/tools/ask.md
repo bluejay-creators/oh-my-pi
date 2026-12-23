@@ -6,6 +6,7 @@ Several viable choices: pick conservative/standard, proceed, state choice.
 
 <instruction>
 - `html`: one <form> of plain semantic HTML, rendered natively in the user's terminal.
+- `preapprove?: { command: string; timeout?: number; pty?: boolean }`: optional single foreground Bash proposal. A native local form MAY show `Approve once`, submitting its answers and permitting only the next directly scheduled call with identical command/timeout/pty. NEVER use background/async/notify/service/name/ready, or a task, nested or batched command. Call Bash next and use its actual result; approval alone executed nothing. Changed args, cancel, remote or unsafe calls still prompt normally. No session/global grant is created.
   - NEVER <script>, <style>, style=, or buttons (<button>, type="submit"): the UI supplies Submit and Cancel.
 - Every control needs a name; the submitted form data arrives as JSON `{"name": value}`.
 - One-of: `<input type="radio">`; many-of: type="checkbox"; long lists: <select>.

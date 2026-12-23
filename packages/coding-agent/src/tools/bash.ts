@@ -61,7 +61,7 @@ import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
-import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
+import { createToolCommandHandler, isLiteralToolCommandLine, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import {
@@ -84,7 +84,8 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { type BashApprovalArgs, bashApprovalArgs, canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { localApprovalOwner, takeLocalApprovalForeground } from "./local-approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -103,11 +104,14 @@ import { resolveShellDirectory } from "./path-utils";
 import {
 	bashApprovalDialect,
 	clauseMutatesShellState,
+	executionTargetIndex,
 	extractLiteralAndChainFromAnalysis,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
+	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
+import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -118,7 +122,7 @@ import {
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { clampTimeout, effectiveBashTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgToolsMaxTimeout } from "./settings";
@@ -395,23 +399,191 @@ function fallbackBashRestrictionSegments(command: string): string[] {
 	return candidates;
 }
 
+/**
+ * `deny`/`prompt` matching of an `argv` rule: against the text and its segments, and against the words the
+ * analyzer read for each simple command, also behind launchers and inline shell scripts (`sudo rm`,
+ * `sh -c 'rm x'`), as `match` rules see them.
+ */
+function argvRuleRestricts(
+	command: string,
+	rule: BashRuleMatcher,
+	restrictionSegments: readonly string[],
+	analysis: BashApprovalAnalysis | null | undefined,
+	dialect: "bash" | "zsh" | undefined,
+): boolean {
+	if (
+		commandRestrictionMatches(command, rule) ||
+		restrictionSegments.some(segment => commandRestrictionMatches(segment, rule))
+	) {
+		return true;
+	}
+	if (!analysis?.valid || !dialect) return false;
+	return [analysis.single, ...(analysis.andChain ?? []).map(clause => clause.simple)].some(
+		simple =>
+			simple?.expansionFree &&
+			approvalExecutionViews(simple.argv, dialect, "").some(view => argvPatternMatches(rule.argv!, view.argv)),
+	);
+}
+
 // `deny`/`prompt` matching: the rule fires when its glob matches the whole
 // command or any single segment of a compound command.
 function commandSegmentMatchesBashApprovalPattern(
 	command: string,
 	rule: BashRuleMatcher,
 	restrictionSegments: readonly string[],
+	analysis?: BashApprovalAnalysis | null,
+	dialect?: "bash" | "zsh",
 ): boolean {
-	if (rule.argv) {
+	if (rule.argv) return argvRuleRestricts(command, rule, restrictionSegments, analysis, dialect);
+	const pattern = rule.match;
+	const firstToken = pattern.split(" ", 1)[0]!;
+	const hasExecutableToken =
+		pattern.includes(" ") &&
+		!firstToken.includes("=") &&
+		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken));
+	if (hasExecutableToken && analysis?.valid && analysis.single?.expansionFree && dialect) {
+		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect, analysis.single.text);
+	}
+	if (hasExecutableToken && analysis?.valid && analysis.andChain && dialect) {
+		const candidates = analysis.andChain.flatMap(clause =>
+			clause.simple?.expansionFree ? [{ argv: clause.simple.argv, raw: clause.simple.text }] : [],
+		);
+		if (candidates.some(({ argv, raw }) => argvScopedBashPatternMatches(pattern, argv, dialect, raw))) {
+			return true;
+		}
 		return (
-			commandRestrictionMatches(command, rule) ||
-			restrictionSegments.some(segment => commandRestrictionMatches(segment, rule))
+			!/["']/u.test(pattern) &&
+			normalizeBashApprovalPattern(command).length > 0 &&
+			bashApprovalPatternMatches(pattern, command)
 		);
 	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(rule.match, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(rule.match, segment));
+	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
+	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
+}
+
+interface ApprovalExecutionView {
+	argv: readonly string[];
+	raw: string;
+}
+
+/** Executable views along ordinary wrappers and inline shell scripts, outermost first. */
+function approvalExecutionViews(
+	argv: readonly string[],
+	dialect: "bash" | "zsh",
+	raw: string,
+	depth = 0,
+): ApprovalExecutionView[] {
+	let firstCommand = 0;
+	while (firstCommand < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[firstCommand]!)) firstCommand++;
+	const current = argv.slice(firstCommand);
+	const rawTokens = raw
+		? lexShellCommand(raw)
+				.filter(token => token.kind === "word")
+				.slice(firstCommand)
+		: [];
+	const rawArgs = (index = 0): string =>
+		rawTokens
+			.slice(index)
+			.map(token => token.raw)
+			.join(" ");
+	if (current.length === 0 || depth >= 8) return [{ argv: current, raw: rawArgs() }];
+	const shellName = current[0]?.split("/").pop()?.toLowerCase();
+	const inlineShell =
+		shellName === "sh" || shellName === "bash" || shellName === "zsh" || shellName === "dash" || shellName === "ksh";
+	const offset = inlineShell ? 0 : executionTargetIndex(current);
+	if (offset === "reject") return [{ argv: current, raw: rawArgs() }];
+	const views: ApprovalExecutionView[] = [{ argv: current, raw: rawArgs() }];
+	if (offset === 0) {
+		const name = current[0]!.split("/").pop()!.toLowerCase();
+		if (name === "xargs") {
+			let index = 1;
+			while (index < current.length && current[index]!.startsWith("-")) index++;
+			if (index < current.length) {
+				views.push(...approvalExecutionViews(current.slice(index), dialect, rawArgs(index), depth + 1));
+			}
+		} else if (inlineShell) {
+			let seenC = false;
+			let index = 1;
+			for (; index < current.length; index++) {
+				const word = current[index]!;
+				if (word === "--") {
+					index++;
+					break;
+				}
+				if (/^[-+][oO]$/.test(word) || word === "--rcfile" || word === "--init-file") {
+					index++;
+					continue;
+				}
+				if (word.startsWith("--")) continue;
+				if (/^[-+][a-zA-Z]+$/.test(word)) {
+					if (word[0] === "-" && word.includes("c")) seenC = true;
+					continue;
+				}
+				break;
+			}
+			const scriptIndex = seenC ? index : -1;
+			if (scriptIndex > 0 && scriptIndex < current.length) {
+				const inner = analyzeBashApproval(current[scriptIndex]!, dialect);
+				if (inner.valid && inner.single?.expansionFree) {
+					views.push(...approvalExecutionViews(inner.single.argv, dialect, current[scriptIndex]!, depth + 1));
+				}
+			} else if (!seenC && index < current.length) {
+				// `bash path/to/tool args` runs the script file as the executable: keep `*/tool ...` rules in force.
+				views.push(...approvalExecutionViews(current.slice(index), dialect, rawArgs(index), depth + 1));
+			}
+		} else if ((name === "source" || name === ".") && current.length > 1) {
+			views.push(...approvalExecutionViews(current.slice(1), dialect, rawArgs(1), depth + 1));
+		}
+		return views;
+	}
+	if (offset < current.length) {
+		views.push(...approvalExecutionViews(current.slice(offset), dialect, rawArgs(offset), depth + 1));
+	}
+	return views;
+}
+
+/** Match from executable position on contiguous argv words, never from a later quoted data argument. */
+function argvScopedBashPatternMatches(
+	pattern: string,
+	argv: readonly string[],
+	dialect: "bash" | "zsh",
+	raw: string,
+): boolean {
+	const hasQuotes = /["']/u.test(pattern);
+	const views = approvalExecutionViews(argv, dialect, hasQuotes ? raw : "", 1);
+	return views.some(
+		view =>
+			argvViewBashPatternMatches(pattern, view.argv) ||
+			commandMatchesBashApprovalPattern(view.raw, { match: pattern }),
+	);
+}
+
+function argvViewBashPatternMatches(pattern: string, unwrapped: readonly string[]): boolean {
+	if (unwrapped.length === 0) return false;
+	const firstSpace = pattern.indexOf(" ");
+	if (firstSpace < 0) return bashApprovalPatternMatches(pattern, unwrapped[0]!);
+	const first = pattern.slice(0, firstSpace);
+	if (!first.endsWith("*")) {
+		const rest = pattern.slice(firstSpace + 1);
+		return (
+			bashApprovalPatternMatches(first, unwrapped[0]!) &&
+			bashApprovalPatternMatches(rest, unwrapped.slice(1).join(" "))
+		);
+	}
+	// A wildcard-adjacent space may be absorbed by the executable-side glob. All other
+	// spaces delimit command words from argument words. Every candidate stays anchored
+	// at argv[0], so `/mytool ...` inside a data word cannot become the executable.
+	const words = pattern.split(" ");
+	for (let index = 1; index <= Math.min(words.length, unwrapped.length); index++) {
+		if (index > 1 && !words[index - 2]!.endsWith("*")) continue;
+		const head = words.slice(0, index).join(" ").trimEnd();
+		const rest = words.slice(index).join(" ").trimStart();
+		const adjusted = rest ? `${head} ${words[index - 1]!.endsWith("*") ? "" : "*"}${rest}` : head;
+		if (bashApprovalPatternMatches(adjusted, unwrapped.join(" "))) return true;
+	}
+	return false;
 }
 
 function isSimpleAllowEligible(
@@ -466,24 +638,84 @@ function simpleCommandAllowsRule(
 	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule);
 }
 
+/** Find the raw command segment that produced an analyzer's decoded view. */
+function rawRestrictionSegment(tokens: ReturnType<typeof lexShellCommand>, decoded: string): string | undefined {
+	for (let start = 0; start < tokens.length; start++) {
+		if (tokens[start]!.kind !== "word") continue;
+		let offset = 0;
+		for (let end = start; end < tokens.length; end++) {
+			const token = tokens[end]!;
+			if (token.kind === "separator") {
+				if (/[\n;&|)]/.test(token.raw)) break;
+				if (token.raw.includes("(")) break;
+				continue;
+			}
+			// Each decoded word extends the same candidate. A mismatched prefix cannot be
+			// repaired by later words; only materialize the raw spelling on an exact match.
+			if (!decoded.startsWith(token.value, offset)) break;
+			offset += token.value.length;
+			if (offset === decoded.length)
+				return tokens
+					.slice(start, end + 1)
+					.map(token => token.raw)
+					.join("");
+			if (decoded[offset] !== " ") break;
+			offset++;
+		}
+	}
+	return undefined;
+}
+
+/** Clause argv is authoritative for its quote-decoded restriction segment. */
+function restrictionSegmentAnalysis(
+	analysis: BashApprovalAnalysis,
+	segment: string,
+	dialect: "bash" | "zsh",
+	rawSegment: (decoded: string) => string | undefined,
+): BashApprovalAnalysis {
+	if (analysis.single?.text === segment) return analysis;
+	const clause = analysis.andChain?.find(clause => clause.restrictionSegments.includes(segment));
+	if (clause) {
+		return clause.simple?.expansionFree ? analyzeBashApproval(clause.text, dialect) : clauseApprovalAnalysis(clause);
+	}
+	return analyzeBashApproval(rawSegment(segment) ?? segment, dialect);
+}
+
 function findNonCompoundBashRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
 	segments: readonly string[],
+	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
 ): BashApprovalPatternRule | undefined {
+	let tokens: ReturnType<typeof lexShellCommand> | undefined;
+	let analyzed: Map<string, BashApprovalAnalysis> | undefined;
+	const rawSegment = (segment: string) => rawRestrictionSegment((tokens ??= lexShellCommand(command)), segment);
+	const analyzeSegment = (segment: string): BashApprovalAnalysis | null => {
+		if (!dialect) return null;
+		const cached = analyzed?.get(segment);
+		if (cached) return cached;
+		const result = analysis?.valid
+			? restrictionSegmentAnalysis(analysis, segment, dialect, rawSegment)
+			: analyzeBashApproval(segment, dialect);
+		(analyzed ??= new Map()).set(segment, result);
+		return result;
+	};
+	const segmentMatch = (segment: string, rule: BashApprovalPatternRule): boolean =>
+		commandSegmentMatchesBashApprovalPattern(segment, rule, [segment], analyzeSegment(segment), dialect ?? undefined);
 	let promptRule: BashApprovalPatternRule | undefined;
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
-			commandRestrictionMatches(command, rule) &&
-			!segments.some(segment => commandRestrictionMatches(segment, rule))
+			commandSegmentMatchesBashApprovalPattern(command, rule, segments, analysis, dialect ?? undefined) &&
+			!segments.some(segment => segmentMatch(segment, rule))
 		) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
 		}
 	}
 	for (const segment of segments) {
-		const segmentRule = rules.find(rule => rule.approval !== "allow" && commandRestrictionMatches(segment, rule));
+		const segmentRule = rules.find(rule => rule.approval !== "allow" && segmentMatch(segment, rule));
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
 	}
@@ -496,16 +728,178 @@ function matchAllowOrRestrictionRule(
 	restrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	analysis?: BashApprovalAnalysis | null,
+	dialect?: "bash" | "zsh",
 ): BashApprovalPatternRule | undefined {
 	return rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule, restrictionSegments),
+			: commandSegmentMatchesBashApprovalPattern(command, rule, restrictionSegments, analysis, dialect),
 	);
 }
 
+/** A character that can start an expansion the analyzer leaves raw in its segments. */
+const EXPANSION_SOURCE_RE = /[$`]/u;
+/**
+ * `${NAME:-word}` and its `-`, `:=`, `=`, `:+`, `+` kin: the expansion can be `word`, which a rule may name.
+ * Not unfolded, so a literal rule cannot see what they become: a bare `${NAME}` or `$NAME`, positional and
+ * special parameters (`${1:-word}`, `${@:-word}`), array elements (`${A[0]:-word}`), indirection
+ * (`${!NAME}`), other operators (`${NAME:?word}`, `${NAME#…}`, `${NAME/…}`), and a `word` that holds
+ * braces, such as a nested `${A:-${B:-word}}`.
+ */
+const PARAMETER_WORD_EXPANSION_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^{}]*)\}/gu;
+
+/** A here-document operator at the start of a string: `<<` or `<<-`, then the delimiter, quoted or not. */
+const HEREDOC_OPERATOR_RE = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))/u;
+
+/** Index just past the backquote that closes a span starting at `start`, or the end of `text`. */
+function backquotedEnd(text: string, start: number): number {
+	for (let i = start; i < text.length; i++) {
+		if (text[i] === "\\") i++;
+		else if (text[i] === "`") return i + 1;
+	}
+	return text.length;
+}
+
+/** Index just past the `"` that closes a string starting at `start`, skipping the substitutions inside. */
+function doubleQuotedEnd(text: string, start: number): number {
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\\") i += 2;
+		else if (ch === '"') return i + 1;
+		else if (ch === "$" && text[i + 1] === "(") i = commandSubstitutionEnd(text, i + 2);
+		else if (ch === "`") i = backquotedEnd(text, i + 1);
+		else i++;
+	}
+	return text.length;
+}
+
+/** Index just past the delimiter lines of the here-document bodies that start at `start`, in order. */
+function heredocBodiesEnd(
+	text: string,
+	start: number,
+	heredocs: readonly { delimiter: string; stripTabs: boolean }[],
+): number {
+	let i = start;
+	for (const { delimiter, stripTabs } of heredocs) {
+		while (i < text.length) {
+			const newline = text.indexOf("\n", i);
+			const line = text.slice(i, newline < 0 ? text.length : newline);
+			i = newline < 0 ? text.length : newline + 1;
+			if ((stripTabs ? line.replace(/^\t+/u, "") : line) === delimiter) break;
+		}
+	}
+	return i;
+}
+
+/**
+ * Index just past the `)` that closes a `$(` whose text starts at `start`, or the end of `text`. Quotes,
+ * nested parentheses and here-document bodies, which may hold any character, are skipped.
+ */
+function commandSubstitutionEnd(text: string, start: number): number {
+	let depth = 1;
+	let heredocs: { delimiter: string; stripTabs: boolean }[] = [];
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\\") {
+			i += 2;
+		} else if (ch === "'") {
+			const close = text.indexOf("'", i + 1);
+			i = close < 0 ? text.length : close + 1;
+		} else if (ch === '"') {
+			i = doubleQuotedEnd(text, i + 1);
+		} else if (ch === "`") {
+			i = backquotedEnd(text, i + 1);
+		} else if (ch === "<" && text.startsWith("<<", i) && text[i + 2] !== "<") {
+			const operator = HEREDOC_OPERATOR_RE.exec(text.slice(i));
+			if (operator) {
+				heredocs.push({ delimiter: operator[2] ?? operator[3] ?? operator[4]!, stripTabs: operator[1] === "-" });
+				i += operator[0].length;
+			} else {
+				i += 2;
+			}
+		} else if (ch === "\n" && heredocs.length > 0) {
+			i = heredocBodiesEnd(text, i + 1, heredocs);
+			heredocs = [];
+		} else {
+			if (ch === "(") depth++;
+			else if (ch === ")" && --depth === 0) return i + 1;
+			i++;
+		}
+	}
+	return text.length;
+}
+
+/**
+ * `segment` with each `$( … )` and backquoted span removed. The analyzer gives the command inside one a
+ * segment of its own, so its text, a here-document body included, is no word of this segment.
+ */
+function withoutCommandSubstitutions(segment: string): string {
+	let out = "";
+	let inDouble = false;
+	let i = 0;
+	while (i < segment.length) {
+		const ch = segment[i]!;
+		if (ch === "\\") {
+			out += segment.slice(i, i + 2);
+			i += 2;
+		} else if (ch === "'" && !inDouble) {
+			const close = segment.indexOf("'", i + 1);
+			const end = close < 0 ? segment.length : close + 1;
+			out += segment.slice(i, end);
+			i = end;
+		} else if (ch === "$" && segment[i + 1] === "(") {
+			i = commandSubstitutionEnd(segment, i + 2);
+		} else if (ch === "`") {
+			i = backquotedEnd(segment, i + 1);
+		} else {
+			if (ch === '"') inDouble = !inDouble;
+			out += ch;
+			i++;
+		}
+	}
+	return out;
+}
+
+/**
+ * Quote-decoded segments of an analyzer segment, its command substitutions removed, plus each with
+ * `${NAME:-word}` read as its `word`.
+ */
+function decodedRestrictionSegments(segment: string): string[] {
+	return fallbackBashRestrictionSegments(withoutCommandSubstitutions(segment)).flatMap(decoded => {
+		const asWord = decoded.replace(PARAMETER_WORD_EXPANSION_RE, "$1");
+		return asWord === decoded ? [decoded] : [decoded, asWord];
+	});
+}
+
+/**
+ * Segments `deny` and `prompt` rules match. The analyzer keeps a word that holds an expansion raw, quotes
+ * included (`rm "-rf${X}" /home/u/x`), so a rule anchored on a literal word start (`rm -*r* /home/u/*`)
+ * would miss it; each such segment is also given quote-decoded, the view the rule was written against,
+ * and with a `${NAME:-word}` expansion read as the `word` it can become.
+ * Only the analyzer's segments are decoded, never the whole line, so a here-document body stays data
+ * (a command substitution in an unquoted body is a segment of its own). A parse the analyzer could not
+ * finish falls back to the whole line's tokenizer segments. Extra segments only ever add restrictions.
+ */
 function restrictionSegmentsFor(text: string, segments: readonly string[], incomplete: boolean): readonly string[] {
-	return incomplete ? [...segments, ...fallbackBashRestrictionSegments(text)] : segments;
+	if (incomplete) return [...segments, ...fallbackBashRestrictionSegments(text)];
+	const decoded = segments
+		.filter(segment => EXPANSION_SOURCE_RE.test(segment))
+		.flatMap(segment => decodedRestrictionSegments(segment));
+	return decoded.length > 0 ? [...segments, ...decoded] : segments;
+}
+
+function clauseApprovalAnalysis(clause: ApprovalAndClause): BashApprovalAnalysis {
+	return {
+		valid: true,
+		hasControlChars: false,
+		hasComment: false,
+		single: clause.simple,
+		restrictionSegments: clause.restrictionSegments,
+		restrictionIncomplete: false,
+	};
 }
 
 function resolveClauseRule(
@@ -513,7 +907,9 @@ function resolveClauseRule(
 	literalEligible: boolean,
 	restrictionSegments: readonly string[],
 	policy: BashPatternPolicy,
+	dialect: "bash" | "zsh" | null,
 ): BashApprovalPatternRule | undefined {
+	const analysis = clauseApprovalAnalysis(clause);
 	return literalEligible
 		? matchAllowOrRestrictionRule(
 				clause.text,
@@ -521,13 +917,16 @@ function resolveClauseRule(
 				restrictionSegments,
 				policy.rules,
 				policy.allowedEnvVars,
+				analysis,
+				dialect ?? undefined,
 			)
-		: findNonCompoundBashRestrictionRule(clause.text, policy.rules, restrictionSegments);
+		: findNonCompoundBashRestrictionRule(clause.text, policy.rules, restrictionSegments, analysis, dialect);
 }
 
 function findBashApprovalPatternRule(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
 	extraRestrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
@@ -542,9 +941,32 @@ function findBashApprovalPatternRule(
 		extraRestrictionSegments.length === 0 &&
 		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
 	if (!allowEligible) {
-		return findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		const restriction = findNonCompoundBashRestrictionRule(command, rules, restrictionSegments, analysis, dialect);
+		if (
+			restriction ||
+			extraRestrictionSegments.length > 0 ||
+			!analysis ||
+			analysis.hasComment ||
+			!simple ||
+			!isQuotedParameterAllowEligible(simple)
+		) {
+			return restriction;
+		}
+		// Plain double-quoted parameters in arguments: an `allow` may vouch for the command, but only
+		// once no `deny` or `prompt` rule matches, whatever the list order.
+		return rules.find(
+			rule => rule.approval === "allow" && simpleCommandAllowsRule(command, simple, rule, allowedEnvVars),
+		);
 	}
-	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+	return matchAllowOrRestrictionRule(
+		command,
+		simple,
+		restrictionSegments,
+		rules,
+		allowedEnvVars,
+		analysis,
+		dialect ?? undefined,
+	);
 }
 
 type BashPatternDecision =
@@ -562,6 +984,7 @@ interface BashPatternPolicy {
 function resolveBashPatternDecision(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
 	extraRestrictionSegments: readonly string[],
 	compoundClauses: readonly (ApprovalAndClause & { simple: ApprovalSimpleCommand })[] | null,
 	patternRules: readonly BashApprovalPatternRule[],
@@ -574,7 +997,13 @@ function resolveBashPatternDecision(
 				rule.approval !== "allow" &&
 				commandRestrictionMatches(command, rule) &&
 				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule, clause.restrictionSegments),
+					commandSegmentMatchesBashApprovalPattern(
+						clause.text,
+						rule,
+						clause.restrictionSegments,
+						clauseApprovalAnalysis(clause),
+						dialect ?? undefined,
+					),
 				)
 			) {
 				if (rule.approval === "deny") return { kind: "deny", rule };
@@ -589,6 +1018,8 @@ function resolveBashPatternDecision(
 				clause.restrictionSegments,
 				patternRules,
 				allowedEnvVars,
+				clauseApprovalAnalysis(clause),
+				dialect ?? undefined,
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
 			if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
@@ -600,6 +1031,7 @@ function resolveBashPatternDecision(
 	const patternRule = findBashApprovalPatternRule(
 		command,
 		analysis,
+		dialect,
 		extraRestrictionSegments,
 		patternRules,
 		allowedEnvVars,
@@ -710,8 +1142,6 @@ interface ManagedBashJobHandle {
 	notices: readonly string[];
 	/** Hand the call's card to the job: later frames carry `details.async` and the last one settles it. */
 	background: () => void;
-	/** Text the run wrote to `out://` while the call was in the foreground, oldest first. */
-	replies: readonly string[];
 	/** Tool command dispatches of the run so far, in invocation order. */
 	toolCommands: () => ToolCommandDispatch[];
 }
@@ -788,7 +1218,7 @@ class TerminalSnapshotDecoder {
 }
 
 /**
- * Records handler answers to a command's URL writes (`> proc://<id>/kill`, `> out://`) as
+ * Records handler answers to a command's URL writes (`> proc://<id>/kill`) as
  * result notices: the shell itself shows only an errno for a refused write.
  */
 function noticeUrlWrites(notices: string[]): (report: UrlWriteReport) => void {
@@ -825,41 +1255,6 @@ function invokedToolCommand(command: string, names: ReadonlySet<string>): string
 		if (name !== undefined && names.has(name)) return name;
 	}
 	return undefined;
-}
-
-/** Operators that may join the commands of a line made only of tool commands. */
-const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
-	"": true,
-	";": true,
-	"&&": true,
-	"||": true,
-	"|": true,
-	"|&": true,
-};
-
-/**
- * Whether every simple command of `command` invokes one of `names`, joined only by `;`, `&&`, `||`,
- * `|` and newlines, with no redirection, expansion or substitution, grouping, comment, backgrounding
- * or assignment prefix. Anything this scan cannot vouch for is not such a line.
- */
-function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean {
-	if (names.size === 0) return false;
-	let commandStart = true;
-	let commands = 0;
-	for (const token of lexShellCommand(command)) {
-		if (token.kind === "separator") {
-			if (!Object.hasOwn(TOOL_COMMAND_LINE_OPERATORS, token.raw.replace(/[ \t\n]/gu, ""))) return false;
-			if (/[\n;&|]/u.test(token.raw)) commandStart = true;
-			continue;
-		}
-		if (/[<>`$\r]/u.test(token.raw) || token.raw.startsWith("#")) return false;
-		if (commandStart) {
-			if (!names.has(token.value)) return false;
-			commands++;
-			commandStart = false;
-		}
-	}
-	return commands > 0;
 }
 
 /**
@@ -964,20 +1359,25 @@ const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.co
  * Executes bash commands with optional timeout and working directory.
  */
 export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+	/** Host-owned identity used to bind a native ask proposal to this exact session's Bash tool. */
+	readonly [localApprovalOwner]: ToolSession;
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
 	/**
-	 * Whether this line is pure tool-command traffic: every simple command is a mounted tool
-	 * command (or a special command), joined only by `;`, `&&`, `||`, `|` and newlines, with no
-	 * redirection, expansion, substitution or assignment — see {@link isToolCommandLine}. Such a
-	 * line runs no program: it dispatches the same session tools a top-level call would, which is
-	 * why a same-name extension replacement hands it back to this tool (#18339). Every other line
-	 * stays the override's.
+	 * Whether this line is pure tool-command traffic: one mounted tool command (or special command)
+	 * whose arguments are literal and fit its schema — see {@link isLiteralToolCommandLine}. Such a
+	 * line runs no program: it dispatches the same session tool a top-level call would, which is why
+	 * a same-name extension replacement hands it back to this tool (#18339). Every other line stays
+	 * the override's.
 	 */
 	servesToolCommandLine(command: string): boolean {
-		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
+		return isLiteralToolCommandLine(this.session, command);
 	}
+
+	/** The args and starting directory this tool passes to its shell or terminal backend. */
+	readonly approvalExecutionArgs = (args: unknown): BashApprovalArgs | undefined =>
+		bashApprovalArgs(args, this.session.cwd);
 
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
@@ -998,10 +1398,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (interception) {
 			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
 		}
-		// A line made only of tool commands runs no program: its text is tool arguments, so
-		// `bash.patterns` and critical patterns would only match data. Each tool command passes
-		// its own approval when it runs; the line itself only reads.
-		if (isToolCommandLine(command, toolCommands)) return "read";
+		// One tool command with literal arguments runs no program: its text is tool arguments, so
+		// `bash.patterns` and critical patterns would only match data. The tool passes its own
+		// approval when it runs; the line itself only reads. Anything more keeps the shell's gate.
+		if (isLiteralToolCommandLine(this.session, command)) return "read";
+		// Before the early exit below, so it also holds in yolo with no `bash.patterns` rules.
+		const signalRule = signalGuardRule(command, () =>
+			bashApprovalDialect(this.session.settings.getShellConfig().shell),
+		);
+		if (signalRule) {
+			return { tier: "exec", override: true, policy: "deny", reason: signalGuardReason(signalRule) };
+		}
 		const { session: policy, authority } = this.#patternPolicies();
 		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
 		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
@@ -1011,8 +1418,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const shell = this.session.settings.getShellConfig().shell;
 		const dialect = bashApprovalDialect(shell);
-		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
-		const repaired = dialect ? repairHeredocContinuations(command) : null;
+		let analysis = dialect ? analyzeBashApproval(command, dialect) : null;
+		let patternCommand = command;
+		if (analysis?.valid) {
+			const chain = analysis.andChain;
+			if (chain) {
+				const keptClauses = chain.filter(clause => !isLiteralToolCommandLine(this.session, clause.text));
+				if (keptClauses.length !== chain.length) {
+					patternCommand = keptClauses.map(clause => clause.text).join(" && ");
+					analysis = analyzeBashApproval(patternCommand, dialect!);
+				}
+			}
+		}
+		const repaired = dialect ? repairHeredocContinuations(patternCommand) : null;
 		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
 		const compoundSegments =
 			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
@@ -1021,8 +1439,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
 		const decision = resolveBashPatternDecision(
-			command,
+			patternCommand,
 			analysis,
+			dialect,
 			extraRestrictionSegments,
 			compoundClauses,
 			policy.rules,
@@ -1034,8 +1453,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			authority === policy
 				? decision
 				: resolveBashPatternDecision(
-						command,
+						patternCommand,
 						analysis,
+						dialect,
 						extraRestrictionSegments,
 						compoundClauses,
 						authority.rules,
@@ -1128,7 +1548,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					rule.approval !== "allow" &&
 					commandRestrictionMatches(command, rule) &&
 					!clauses.some((clause, idx) =>
-						commandSegmentMatchesBashApprovalPattern(clause.text, rule, clauseRestrictions[idx]!),
+						commandSegmentMatchesBashApprovalPattern(
+							clause.text,
+							rule,
+							clauseRestrictions[idx]!,
+							clauseApprovalAnalysis(clause),
+							dialect,
+						),
 					)
 				) {
 					return null;
@@ -1155,11 +1581,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const isCritical = segmentCritical[i]!;
 			const literalEligible = clauseEligibility[i]!;
 			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
-			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
+			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy, dialect);
 			const authorityRule =
 				authority === policy
 					? segmentRule
-					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority);
+					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority, dialect);
 			const promptRule =
 				authorityRule?.approval === "prompt"
 					? authorityRule
@@ -1174,8 +1600,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				authorityRule?.approval !== "deny" &&
 				segmentRule?.approval === "allow";
 			if (mutatesShellState) chainUntainted = false;
-			if (covered && segmentRule) {
-				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
+			if (covered) {
+				const suffix = `: ${segmentRule!.match}`;
+				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed${suffix})`);
 			} else {
 				const reason = promptRule
 					? `prompt: ${promptRule.match}`
@@ -1256,12 +1683,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 	readonly strict = true;
 
-	constructor(private readonly session: ToolSession) {}
+	constructor(private readonly session: ToolSession) {
+		this[localApprovalOwner] = session;
+	}
 
 	/**
 	 * URL filesystem for one embedded-shell run: this session's context, cancelled by the run's own
-	 * signal. Without `onReply`/`onWrite` the run's writes to `out://` and other handler-written URLs
-	 * are refused.
+	 * signal. Without `onWrite` the run's writes to handler-written URLs are refused.
 	 */
 	#urlFilesystem(
 		signal: AbortSignal | undefined,
@@ -1510,8 +1938,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			requestedTimeoutSec?: number;
 			notices?: readonly string[];
 			wallTimeMs?: number;
-			/** Text the run wrote to `out://`. */
-			replies?: readonly string[];
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
 			/** Tool command dispatches of the run, in invocation order. */
@@ -1586,7 +2012,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			details.exitCode = exitCode;
 		}
 		if (outputIncomplete) details.outputIncomplete = true;
-		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
@@ -1701,7 +2126,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices?: readonly string[];
 			/** Why the call left the foreground early; see {@link formatBackgroundNotice}. */
 			reason?: string;
-			replies?: readonly string[];
 			trace?: ShellTrace;
 			toolCommands?: readonly ToolCommandDispatch[];
 		} = {},
@@ -1711,7 +2135,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 		const trace = options.trace && persistedShellTrace(options.trace);
 		if (trace) details.trace = trace;
-		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (timeoutSec === undefined) {
 			details.timeoutDisabled = true;
@@ -1800,33 +2223,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let backgrounded = false;
 		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
 		const notices = [...(options.notices ?? [])];
-		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
 		let liveTrace: ShellTrace | undefined;
-		// While the call waits on the run, every frame of its card carries the replies so far and the
-		// transcript draws the new ones. A backgrounded job's frames carry none: the call's result already did.
 		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
-		const withReplies = (details: BashProgressDetails): BashProgressDetails => {
+		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
 			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
-			const withCommands = {
+			return {
 				...withTrace,
 				...toolCommandRecorder.details(),
 				...(withTrace.access === undefined ? access.access(toolCommandRecorder.list()) : {}),
 			};
-			return !backgrounded && replies.length > 0 ? { ...withCommands, replies: [...replies] } : withCommands;
-		};
-		// Replies reach the user only while the call waits on the run: once it returns, nothing draws them.
-		const onReply = (text: string): void => {
-			if (backgrounded) {
-				throw new ToolError("out:// replies reach the user only while the command runs in the foreground.");
-			}
-			replies.push(text);
-			options.onUpdate?.({
-				content: [{ type: "text", text: latestText }],
-				details: withReplies(latestProgressDetails ?? {}),
-			});
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
 		// run while the call still waits on it; once backgrounded the run just waits for the user.
@@ -1860,7 +2268,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withReplies(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
 					});
 					await reported;
 				};
@@ -1921,7 +2329,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							runSignal,
 							{
 								tier: options.approvalTier,
-								onReply,
 								onWrite: noticeUrlWrites(notices),
 								toolCallId: options.toolCallId,
 							},
@@ -1989,7 +2396,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						requestedTimeoutSec: options.requestedTimeoutSec,
 						notices,
 						wallTimeMs,
-						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
 						toolCommands: toolCommandRecorder.list(),
 						access,
@@ -2065,7 +2471,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			background: () => {
 				backgrounded = true;
 			},
-			replies,
 			toolCommands: () => toolCommandRecorder.list(),
 		};
 	}
@@ -2144,6 +2549,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (cd.separator === ";") ran.cdSeparator = ";";
 		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
+		const localForeground = takeLocalApprovalForeground(this, ctx);
 		const name = blankToUndefined(rawName);
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		if (!name) validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
@@ -2336,12 +2742,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
-		// A positive `tools.maxTimeout` caps it like any other value (#21164).
 		const requestedTimeoutSec = rawTimeout ?? TOOL_TIMEOUTS.bash.default;
-		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
-		const timeoutSec = timeoutDisabled
-			? undefined
-			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
+		const timeoutSec = effectiveBashTimeout(rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
@@ -2360,10 +2762,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
-		// instead of failing every bash call until a slot frees up.
 		if (!pty && !bridgeTerminalAvailable && autoBgManager && !autoBgManager.atCapacity) {
+			// instead of failing every bash call until a slot frees up.
 			const foregroundWaitMs =
-				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
+				this.session.timedPromotion === false || localForeground
+					? undefined
+					: resolveAutoBackgroundWaitMs(timeoutMs);
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();
@@ -2456,7 +2860,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
 				reason,
-				replies: job.replies,
 				trace: job.getLatestTrace(),
 				toolCommands: job.toolCommands(),
 			});
@@ -2792,8 +3195,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
 		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
 		const commandSignal = toolCommandSignal(signal);
-		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
-		const replies: string[] = [];
+		// Each frame of the card repeats the latest preview.
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
@@ -2803,7 +3205,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
-							...(replies.length > 0 ? { replies: [...replies] } : {}),
 							...(trace ? { trace } : {}),
 							...toolCommandRecorder.details(),
 							...access.access(toolCommandRecorder.list()),
@@ -2850,10 +3251,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						signal,
 						{
 							tier: approvalTier,
-							onReply: text => {
-								replies.push(text);
-								emitFrame?.();
-							},
 							onWrite: noticeUrlWrites(pendingNotices),
 							toolCallId,
 						},
@@ -2918,7 +3315,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			requestedTimeoutSec,
 			notices: pendingNotices,
 			wallTimeMs,
-			replies,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
 			sanitizeOutput,

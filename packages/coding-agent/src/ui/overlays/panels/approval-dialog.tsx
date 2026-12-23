@@ -90,9 +90,43 @@ export interface ApprovalDialogProps {
 	onDeny(): void;
 }
 
-/** Prompt lines as shown: escapes stripped, tabs expanded, trailing blank lines dropped. */
+/**
+ * Code points that draw nothing or can disguise what follows: controls, format characters,
+ * surrogates, private use, unassigned, line/paragraph separators, default-ignorables and variation
+ * selectors, plus blanks other than the ASCII space (NBSP, em/ideographic spaces, the braille blank,
+ * Hangul and Mongolian fillers).
+ */
+const HIDDEN_RE =
+	/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u2800\u115f\u1160\u3164\uffa0\u180e]|(?! )\p{Zs}/u;
+const HIDDEN_RUN_RE = new RegExp(`(${HIDDEN_RE.source})\\1*`, "gu");
+/** A run of spaces long enough to push the rest of a line out of view; leading indentation is kept. */
+const SPACE_RUN_RE = /(?<=\S) {4,}(?=\S)/gu;
+/**
+ * Leading blanks deeper than code indents (four levels of four columns), which can push a command's
+ * continuation line off a card that cuts rows at the end. Tabs are spaces by now, so this covers them.
+ */
+const LEADING_SPACE_RUN_RE = /^ {17,}(?=\S)/u;
+
+const codePoint = (char: string): string => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`;
+
+/**
+ * The approval card shows what will run, so nothing in it may be invisible: hidden code points show
+ * as `⟨U+XXXX⟩` (a run of one as `⟨N × U+XXXX⟩`), and interior runs of 4+ spaces and leading runs
+ * of 17+ as `⟨N spaces⟩`.
+ */
+export function revealHidden(line: string): string {
+	return line
+		.replace(HIDDEN_RUN_RE, (run, char: string) => {
+			const n = [...run].length;
+			return n === 1 ? `⟨${codePoint(char)}⟩` : `⟨${n} × ${codePoint(char)}⟩`;
+		})
+		.replace(SPACE_RUN_RE, run => `⟨${run.length} spaces⟩`)
+		.replace(LEADING_SPACE_RUN_RE, run => `⟨${run.length} spaces⟩`);
+}
+
+/** Prompt lines as shown: escapes stripped, tabs expanded, hidden text revealed, trailing blank lines dropped. */
 function promptLines(text: string): string[] {
-	const lines = replaceTabs(stripEscapes(text)).split("\n");
+	const lines = replaceTabs(stripEscapes(text)).split("\n").map(revealHidden);
 	while (lines.length > 0 && lines.at(-1)!.trim() === "") lines.pop();
 	return lines;
 }

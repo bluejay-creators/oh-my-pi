@@ -36,6 +36,7 @@ import type {
 	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUISearchSource,
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
@@ -53,8 +54,10 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import type { LocalApprovalDialogOptions, LocalApprovalOffer } from "../../tools/local-approval";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { LOCAL_APPROVAL_ACTION, localApprovalAborted, localApprovalOption } from "../../tools/local-approval";
 import {
 	cardQuestion,
 	choiceValue,
@@ -90,6 +93,7 @@ import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/ap
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
@@ -261,6 +265,7 @@ export class ExtensionUiController {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
+			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
@@ -427,6 +432,7 @@ export class ExtensionUiController {
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
+			ownMcpLease: async server => this.ctx.mcpManager?.ownLease(server, session.sessionManager.getSessionId()),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),
@@ -949,6 +955,10 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
+		const localOptions = dialogOptions as ExtensionUIDialogOptions & {
+			readonly [localApprovalOption]?: LocalApprovalOffer;
+		};
+		const grant = localOptions[localApprovalOption];
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
@@ -975,7 +985,13 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
-					actions: declinable ? DECLINE_ACTIONS : undefined,
+					actions: grant
+						? [{ id: LOCAL_APPROVAL_ACTION, label: "Approve once" }]
+						: declinable
+							? DECLINE_ACTIONS
+							: undefined,
+					approveOnce: grant?.approve,
+					strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
@@ -983,6 +999,15 @@ export class ExtensionUiController {
 			const unmount = this.#mountAsk(
 				() =>
 					HtmlFormDialog({
+						approval: grant
+							? {
+									command: grant.command,
+									cwd: grant.cwd,
+									effectiveTimeout: grant.effectiveTimeout,
+									timeout: grant.timeout,
+									pty: grant.pty,
+								}
+							: undefined,
 						model,
 						media,
 						now: askClock(timeout),
@@ -1020,7 +1045,8 @@ export class ExtensionUiController {
 					: undefined;
 			return () => {
 				stopImagePaste?.();
-				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
+				// Closed by its signal (a message sent instead, a remote answer or an abort).
+				if (signal?.aborted) (dialogOptions as LocalApprovalDialogOptions | undefined)?.[localApprovalAborted]?.();
 				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
@@ -1072,7 +1098,8 @@ export class ExtensionUiController {
 				() => swipeDeckKeyHints(model),
 			);
 			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				// Closed by its signal: granting is local-only and cannot survive an aborted native deck.
+				if (signal?.aborted) (dialogOptions as LocalApprovalDialogOptions | undefined)?.[localApprovalAborted]?.();
 				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
@@ -1537,6 +1564,34 @@ export class ExtensionUiController {
 						onRight: thenCancel("onRight"),
 						maxVisible,
 						slider: extra?.slider,
+					}),
+				focusKind("picker", "list"),
+			);
+			return () => this.hideHookSelector();
+		});
+	}
+
+	/**
+	 * Show a selector over options `source` fetches as the user types. Local only: a collab guest
+	 * cannot drive a live search, so it is not offered to one.
+	 */
+	showSearchSelector<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined> {
+		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
+			this.ctx.hookSelector = this.#showEditorAreaDialog(
+				() =>
+					SearchSelector({
+						title,
+						source,
+						onSelect: value => settle(value),
+						onCancel: () => settle(undefined),
+						maxVisible,
+						helpText: dialogOptions?.helpText,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
 			);

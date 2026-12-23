@@ -925,6 +925,80 @@ describe("extension transcript presenters", () => {
 		expectText(chat(), ["AFTER-ROW"], ["BEFORE-ROW"]);
 	});
 
+	describe("a `!` run queued mid-run moves into the transcript without a typed prompt", () => {
+		// Regression guard: only a submitted prompt moved queued runs into the transcript, so a pane
+		// driven by mailbox or extension wakes (nobody typing) kept the run pinned below the composer.
+		const pending = () => renderRows(() => term.frame.pendingShellRuns.nodes).join("\n");
+
+		async function queueRun(): Promise<void> {
+			stubShell();
+			await start();
+			await runBashMidRun("echo queued");
+			expect(pending()).toContain("echo queued");
+			expect(chat()).not.toContain("echo queued");
+		}
+
+		function expectMoved(): void {
+			expect(pending()).not.toContain("echo queued");
+			expectText(chat(), ["echo queued", "LIVE-OUT"]);
+		}
+
+		it("when the run ends", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+			expectMoved();
+		});
+
+		it("when the run pauses between loops", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_pause", messages: [], yielded: true, awaiting: false });
+			expectMoved();
+		});
+
+		it("before a wake's turn starts", async () => {
+			await queueRun();
+			await mode.eventController.handleEvent({ type: "agent_start" });
+			expectMoved();
+		});
+
+		it("but not at a focused worker's loop boundaries while main's run goes on", async () => {
+			// Regression guard: a worker's `agent_start` or `agent_pause` mounted main's queued run
+			// into the worker's view while main still streamed; the worker's `agent_end` already kept it.
+			await queueRun();
+			// A distinct view session that still answers as the main session (getters run on the target).
+			const worker = new Proxy(session, {
+				get(target, key) {
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			Object.defineProperty(mode, "viewSession", { configurable: true, get: () => worker });
+			Object.defineProperty(session, "isRunActive", { configurable: true, get: () => true });
+			const expectKept = () => {
+				expect(pending()).toContain("echo queued");
+				expect(chat()).not.toContain("echo queued");
+			};
+			try {
+				await mode.eventController.handleEvent({ type: "agent_start" });
+				expectKept();
+				await mode.eventController.handleEvent({
+					type: "agent_pause",
+					messages: [],
+					yielded: true,
+					awaiting: false,
+				});
+				expectKept();
+				await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+				expectKept();
+			} finally {
+				Reflect.deleteProperty(mode, "viewSession");
+				Reflect.deleteProperty(session, "isRunActive");
+			}
+			await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+			expectMoved();
+		});
+	});
+
 	it("draws a `!` run in full while every block is expanded, live and resumed", async () => {
 		// Regression guard: Ctrl+O opening every block but a `!` run, which a presenter kept compact.
 		await installExtensions(

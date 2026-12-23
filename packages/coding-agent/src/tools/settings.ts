@@ -487,6 +487,68 @@ export const cfgToolsApprovalMode = register({
 	},
 });
 
+// Seconds before an unanswered interactive tool approval is denied as a timeout.
+// Zero (and unset) waits indefinitely; this is a fail-closed deadline for prompt
+// rules holding a turn open, not a way to bypass approval: a timeout is never
+// an approval. When the deadline fires the broker settles the request as a
+// typed timeout denial and emits `tool_approval_timed_out` so an escalation
+// hook (e.g. an inbox mailer) can act on it.
+export const cfgToolsApprovalTimeout = register({
+	id: "tools.approvalTimeout",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Tool Approval Timeout",
+		description:
+			"Seconds before an unanswered tool approval is denied as a timeout and reported to escalation handlers (0 = no deadline).",
+		options: [
+			{ value: "0", label: "No deadline" },
+			{ value: "60", label: "1 minute" },
+			{ value: "300", label: "5 minutes" },
+		],
+	},
+	validate: raw => {
+		if (raw !== undefined && (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 2_147_483.647)) {
+			throw new Error("tools.approvalTimeout must be seconds between 0 and 2147483.647");
+		}
+	},
+});
+
+// When true, a timed-out approval also emits a dedicated `tool_approval_timed_out`
+// event for escalation handlers (inbox notifications, paging, etc.). The denial
+// itself (`tool_approval_resolved`) always fires; this controls only the optional
+// escalation signal.
+//
+// `tools.approvalTimeoutRouteToInbox` is a deprecated alias kept for compatibility
+// with the original local fork's config; new config should use the canonical
+// `tools.approvalTimeoutEscalate` name.
+export const cfgToolsApprovalTimeoutEscalate = register({
+	id: "tools.approvalTimeoutEscalate",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Escalate Timed-Out Approvals",
+		description:
+			"Emit `tool_approval_timed_out` when an approval expires so escalation hooks (inbox, paging) can act. The denial itself is unaffected.",
+	},
+});
+
+/** Deprecated alias for {@link cfgToolsApprovalTimeoutEscalate}; kept for back-compat with the local-fork config name. */
+export const cfgToolsApprovalTimeoutRouteToInbox = register({
+	id: "tools.approvalTimeoutRouteToInbox",
+	type: "boolean",
+	default: undefined,
+	validate: raw => {
+		if (raw !== undefined && typeof raw !== "boolean") {
+			throw new Error("tools.approvalTimeoutRouteToInbox must be a boolean; prefer tools.approvalTimeoutEscalate.");
+		}
+	},
+});
+
 // Which keys answer an approval prompt in the interactive TUI.
 //   "default" — Enter takes the highlighted choice, arrows move it; with a draft, Enter
 //               sends it (denying the pending calls).
@@ -1283,19 +1345,6 @@ export const cfgAskEnabled = register({
 		group: "Available Tools",
 		label: "Ask",
 		description: "Enable the ask tool for interactive user questions",
-	},
-});
-
-export const cfgOutEnabled = register({
-	id: "out.enabled",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "Out",
-		description:
-			"Let the agent reply mid-task by writing to out://, shown like a response without ending its turn. Unset: on in the interactive TUI, off in print, RPC, and ACP",
 	},
 });
 

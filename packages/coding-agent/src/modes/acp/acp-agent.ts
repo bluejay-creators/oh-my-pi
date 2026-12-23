@@ -3559,6 +3559,8 @@ export class AcpAgent implements Agent {
 				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				ownMcpLease: async server =>
+					record.mcpManager?.ownLease(server, record.session.sessionManager.getSessionId()),
 			},
 			{
 				getContextUsage: () => record.session.getContextUsage(),

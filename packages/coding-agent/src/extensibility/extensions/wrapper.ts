@@ -19,6 +19,7 @@ import {
 	denyError,
 	extensionAnswerable,
 	recordApprovalGrant,
+	bashApprovalArgsDigest,
 	buildApprovalPrompt,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -32,11 +33,15 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
+import { directlyScheduled } from "../../tools/local-approval";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { BashApprovalArgs } from "../../tools/approval";
+
+type ApprovalExecutionAttestor = { approvalExecutionArgs?: (args: unknown) => BashApprovalArgs | undefined };
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -263,6 +268,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
+		// Directly scheduled work advances the one-use ask-to-Bash transition before its execution gates run.
+		context?.approvalBroker?.locals.hold(context);
+		this.runner.approvalBroker?.locals.hold(context);
 		const secrets = context?.toolSecrets;
 		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
 		try {
@@ -271,7 +279,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					params,
 					signal,
-					onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
+					onUpdate &&
+						(update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))),
 					context,
 				),
 			);
@@ -520,6 +529,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 			}
 		}
+		const argsRewritten = effectiveParams !== params;
+		const localForward =
+			this.tool.name === "bash" &&
+			directlyScheduled(context, toolCallId, this.tool.customWireName ?? this.tool.name);
 
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
@@ -536,6 +549,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
+			const approvedBashArgs =
+				!privateApproval && this.tool.name === "bash"
+					? (this.tool as ApprovalExecutionAttestor).approvalExecutionArgs?.(effectiveParams)
+					: undefined;
+			const approvedBashArgsDigest = bashApprovalArgsDigest(approvedBashArgs);
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
 				outcome = await this.runner.approvalBroker.request(
@@ -559,10 +577,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 							approvalMode,
+							...(resolved.source ? { source: resolved.source } : {}),
+							...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
 							safetyChecks,
+							...(approvedBashArgsDigest ? { bash_args_sha256: approvedBashArgsDigest } : {}),
+							...(approvedBashArgs ? { bash_args: approvedBashArgs } : {}),
 						},
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),
+						preauthorized:
+							localForward && hasUI
+								? this.runner.takeLocalApproval(
+										this.runner.localApprovalTarget(
+											toolCallId,
+											this.tool,
+											privateParams,
+											context,
+											approvalSettings,
+											resolved,
+											pendingSafetyChecks.length > 0,
+											privateApproval,
+											acpBypass,
+											argsRewritten,
+										),
+										context,
+									)
+								: false,
 						...(secrets && { sanitizeText: secrets.sanitizeText }),
 						onDialog: () => {
 							context?.onApprovalPrompt?.();

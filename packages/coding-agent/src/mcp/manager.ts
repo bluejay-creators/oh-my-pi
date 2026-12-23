@@ -38,7 +38,7 @@ import {
 	validateServerConfig,
 } from "./config";
 import { validateServerName } from "./config-writer";
-import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
+import { type McpHostAccess, type McpOwnedLease, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
 import { MCPOAuthLoginRequiredError } from "./errors";
@@ -321,6 +321,8 @@ export interface MCPManagerApi {
 	addToolsChangedListener(listener: () => void): () => void;
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
 	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
+	/** Read a session's live stdio ownership proof, without starting a server. */
+	ownLease(serverName: string, hostSessionId: string): McpOwnedLease | undefined;
 	/** Names of currently connected servers. */
 	getConnectedServers(): string[];
 	/** Cached resources/templates of one server. */
@@ -577,6 +579,10 @@ export class MCPManager implements MCPManagerApi {
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
 	) {}
+
+	ownLease(serverName: string, hostSessionId: string): McpOwnedLease | undefined {
+		return this.#connections.get(serverName)?.transport.ownLease(hostSessionId);
+	}
 
 	/**
 	 * Re-point project config discovery and the advertised roots at `cwd` after

@@ -53,6 +53,7 @@ import { type BuildSystemPromptResult, type RenderedToolCatalog, toolReadsSkillU
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
+	type ResolvedApproval,
 	approvalRestrictions,
 	denyError,
 	resolveApproval,
@@ -1673,6 +1674,8 @@ export class SessionTools {
 						target.name,
 						mode,
 						acpResolved.reason,
+						acpResolved.source,
+						acpResolved.policyKey,
 						permissionIntent.title,
 						ctx,
 					);
@@ -1773,6 +1776,8 @@ export class SessionTools {
 		toolName: string,
 		approvalMode: ApprovalMode,
 		reason: string | undefined,
+		source: ResolvedApproval["source"],
+		policyKey: string | undefined,
 		title: string,
 		ctx: AgentToolContext | undefined,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
@@ -1816,6 +1821,8 @@ export class SessionTools {
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			source,
+			...(policyKey ? { policyKey } : {}),
 			prompt: { full: title, compact: title },
 			safetyChecks: false,
 			answerable: false,

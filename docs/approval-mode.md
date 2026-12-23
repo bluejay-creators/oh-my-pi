@@ -15,7 +15,7 @@ When an execute-time caller supplies neither settings nor `autoApprove`, approva
 
 ### Tools run as commands
 
-A mounted tool called as a bash command is approved by its own tier and `tools.approval.<tool>` policy at dispatch time, exactly like a direct call: the gate is `ExtensionToolWrapper.execute` in `packages/coding-agent/src/extensibility/extensions/wrapper.ts`, which wraps every registry tool. The outer `bash` gate treats a line made only of tool commands as `read`, so each command then passes its own approval; any other line follows the normal `bash` approval. When a command raises a prompt while the bash call is running as a foreground-backed job, the run is promoted to a background job so the prompt can be answered while the command keeps running.
+A mounted tool called as a bash command is approved by its own tier and `tools.approval.<tool>` policy at dispatch time, exactly like a direct call: the gate is `ExtensionToolWrapper.execute` in `packages/coding-agent/src/extensibility/extensions/wrapper.ts`, which wraps every registry tool. The outer `bash` gate treats a line that is one tool command with literal, schema-valid arguments as `read`, so the command then passes its own approval; any other line, including several tool commands joined by operators, follows the normal `bash` approval. When a command raises a prompt while the bash call is running as a foreground-backed job, the run is promoted to a background job so the prompt can be answered while the command keeps running.
 
 ## Modes
 
@@ -120,6 +120,22 @@ These explicit chain and segment restrictions are resolved before the existing r
 
 This pattern policy controls approval for the `bash` tool; it is not process or filesystem containment. An approved command retains the shell's ambient filesystem, network, and subprocess access. The `eval` tool also declares the `exec` tier and can spawn a shell via subprocess, so a `bash.patterns` `deny` rule does not apply to the same command run through `eval` — under `yolo`, that `exec` call resolves to `allow`. To gate the shell `eval` can reach, add a `tools.approval.eval` policy (`prompt` or `deny`) alongside `bash.patterns`.
 
+### Signal guard
+
+`bash` denies a `kill`, `pkill` or `killall` whose targets the command does not state. The deny is built in, runs before `bash.patterns`, and holds in every mode, `yolo` included; an `allow` rule or `tools.approval.bash: allow` does not lift it. The reason names the rule:
+
+| Rule | Denied | Ordinary approval |
+| --- | --- | --- |
+| `literal-target` | `kill $(ps …)`, `` kill `…` ``, `kill $PID`, globs, brace ranges, names, `find -exec kill {}` | one or more literal positive PIDs (`kill -s TERM 123 456`), literal job specs (`kill %1`), the last background job written exactly `$!`, `"$!"` or `${!}` |
+| `process-group` | PID `0`, `-1` and any negative PID, with or without `--` or a signal | |
+| `piped-target` | `xargs kill`, `parallel kill` | `xargs kill -0` |
+| `broad-name` | every `pkill` and `killall` except the form on the right | `pkill [-SIGNAL] -x <plain-name>` |
+| `unparsed` | a command the shell parser rejects, or a launcher option it cannot see through (`sudo -s`, `env -S`), that would run one of the three | |
+
+Signal 0 only checks that a process exists, so `kill -0` accepts any target; `kill -l` is not affected. The guard reads every step of a chain, pipeline, group, function or substitution, and looks through absolute paths, `command`/`env`/`sudo`-style launchers, `sh -c`, `eval` and `trap`. Text that only mentions the names (`echo kill`, a commit message, `grep kill`) is not matched.
+
+It guards against accidents and is not a sandbox. It does not see a command an `eval` cell runs (`sh(…)` or a subprocess), a script file, a script a shell reads from standard input (`bash <<'EOF'`, `… | sh`), a remote command (`ssh host '…'`), `su -c`, launchers it does not know (`watch`, `uv run`) or that a variable names (`$SUDO kill …`), another program that signals (`python -c 'os.kill(…)'`, `fuser -k`), an alias, or a name built at run time.
+
 ### Computer safety
 
 The disabled-by-default Eval [`computer` API](./computer-use.md) chooses its tier per call:
@@ -213,6 +229,19 @@ Precedence is the normal settings precedence: runtime flags (`--approval-mode`, 
 For `bash`, ACP resolves `bash.patterns`, critical-command overrides, per-tool policies, and the approval mode before requesting permission: `allow` runs without a card, `deny` blocks without a card, and `prompt` uses `session/request_permission`. An “Always allow” choice covers later ordinary `bash` calls in the session; critical commands and explicit prompt patterns still require a card on every call.
 
 For `delete`, `move`, and `edit` patches containing deletion or rename operations, the additional editor-side gate remains operation-category scoped. Ordinary file-content edits do not use that extra gate. Generic approval prompts use form elicitation when the client advertises `elicitation.form`. A rejected, cancelled, or unsupported prompt rejects or cancels the tool call.
+
+## Unanswered approvals
+
+An interactive tool approval that no one answers (an `Allow tool: bash` card left open, an `Allow tool: write` dialog the user never picks) waits indefinitely by default. Settings bound that wait:
+
+- `tools.approvalTimeout` (number, seconds, default `0`): the deadline. `0` or unset keeps the legacy wait-forever behavior. Values above `0` arm a timer per request the moment the dialog opens.
+- `tools.approvalTimeoutEscalate` (boolean, default `true`): whether to emit the dedicated `tool_approval_timed_out` event for escalation/inbox hooks. The denial itself (`tool_approval_resolved`) always fires; this only gates the optional escalation signal. The deprecated alias `tools.approvalTimeoutRouteToInbox` from the original local fork is still honored when set and wins over the canonical key.
+
+When the deadline fires the broker records a **denial**, not an approval — a timeout NEVER approves. The denial is reported through the session journal and the `tool_approval_resolved` event with `by: "local"` and a `Tool approval timed out (tools.approvalTimeout)` reason, and (when escalation is enabled) a `tool_approval_timed_out` event with `{approvalId, sessionId, toolCallId, toolName, preview, timeoutMs}` follows in the same settle. An extension or other escalation hook listening on `tool_approval_timed_out` (for example a fast-escalation mailer) can forward the unanswered call to a human inbox or paging channel without racing the denial.
+
+The approval card shows a live countdown (`Allow tool: bash (59s)`) and a keypress racing the timer resolves exactly once — whichever settles first wins, and the later one is a no-op. Abort (Esc, session switch) wins over a pending timer and rejects as `Aborted`, never as a timeout.
+
+A timeout rejects the tool call with `ToolApprovalTimeoutError`; the wrapper reports it as a denied tool result, so the model sees a denial that explicitly says the deadline (not user intent) was the reason.
 
 ## Subagents
 

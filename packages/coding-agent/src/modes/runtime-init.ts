@@ -10,6 +10,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
+import type { MCPManagerApi } from "../mcp/manager";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -36,6 +37,8 @@ export interface InitializeExtensionsOptions {
 	trackExtensionSend?: (task: Promise<unknown>) => void;
 	/** Optional filter applied to tool names an extension activates. */
 	filterActiveTools?: (toolNames: string[]) => string[];
+	/** Scoped live manager backing extension stdio ownership checks. */
+	mcpManager?: MCPManagerApi;
 	/**
 	 * Optional wrapper around extension-initiated session changes (new, branch,
 	 * navigate, switch, reload), so the host can quiesce and reattach its own per-session
@@ -65,6 +68,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		onShutdown,
 		mode = "print",
 		uiContext,
+		mcpManager,
 		markAgentInvokingMessage,
 		trackAgentInvokingMessage,
 		trackExtensionSend,
@@ -154,6 +158,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			ownMcpLease: async server => mcpManager?.ownLease(server, session.sessionManager.getSessionId()),
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
 		{

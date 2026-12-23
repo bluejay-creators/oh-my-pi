@@ -64,6 +64,7 @@ Interception behavior:
 - command is blocked **only** when:
    - regex rule matches, and
    - the suggested tool is present in `ctx.toolNames`.
+- rules with `allowIntent: true` are skipped when the **original** command carries an explicit non-empty intent marker (a leading `INTENT="<reason>"` assignment or a trailing `# intent: <reason>` comment). The empty reason (`INTENT=""`, `INTENT="   "`, `# intent:`) does not bypass. Only the redirect is suppressed: approval rules continue to apply. Defaults to `false`.
 - invalid regex rules are silently skipped.
 - on block, `BashTool` throws `ToolError` with message:
    - `Blocked: ...`

@@ -582,17 +582,25 @@ async function readBoundedSource(absolutePath: string, signal?: AbortSignal): Pr
 	return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-async function readArgumentSource(
-	argument: string,
-	options: ToolCliParseOptions,
-): Promise<{ origin: string; text: string } | undefined> {
+/** Text an argument source supplied, and where it came from. */
+interface ArgumentSource {
+	origin: string;
+	text: string;
+}
+
+/** Whether `argument` names an argument source rather than stating its value: `-` (stdin) or `@FILE`. */
+function isArgumentSource(argument: string): boolean {
+	return argument === "-" || (argument.startsWith("@") && argument.length > 1);
+}
+
+/** Read the source an {@link isArgumentSource} argument names. */
+async function readArgumentSource(argument: string, options: ToolCliParseOptions): Promise<ArgumentSource> {
 	if (argument === "-") {
 		if (Buffer.byteLength(options.stdin) > TOOL_CLI_INPUT_LIMIT_BYTES) {
 			throw new ToolCliUsageError(`argument source exceeds ${TOOL_CLI_INPUT_LIMIT_BYTES}-byte limit`);
 		}
 		return { origin: "<stdin>", text: options.stdin };
 	}
-	if (!argument.startsWith("@") || argument.length === 1) return undefined;
 	const rawPath = argument.slice(1);
 	try {
 		const readSource = options.readSource ?? readBoundedSource;
@@ -725,12 +733,12 @@ function validateRequired(schema: JsonObject, value: unknown, propertyPath: stri
 	}
 }
 
-/** Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. */
-export async function parseToolArgs(
-	schema: unknown,
-	argv: string[],
-	options: ToolCliParseOptions,
-): Promise<Record<string, unknown>> {
+/**
+ * Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. Yields each
+ * argument source (`-`, `@FILE`) the binding needs and resumes with its text, so one binder serves
+ * both the parse that reads sources and the check that refuses them.
+ */
+function* bindToolArgs(schema: unknown, argv: string[]): Generator<string, Record<string, unknown>, ArgumentSource> {
 	const normalized = normalizeToolCliSchema(schema);
 	const leaves = unambiguousCliLeaves(schemaLeaves(normalized)).leaves;
 	const output = createJsonObject();
@@ -753,17 +761,17 @@ export async function parseToolArgs(
 			activeArrayLeaf = undefined;
 			continue;
 		}
-		if (argument === "-" || (argument.startsWith("@") && argument.length > 1)) {
+		if (isArgumentSource(argument)) {
 			activeArrayLeaf = undefined;
-			const source = await readArgumentSource(argument, options);
-			bindSource(leaves, output, overrides, source!.text, source!.origin);
+			const source = yield argument;
+			bindSource(leaves, output, overrides, source.text, source.origin);
 			continue;
 		}
 		if (argument === "-j" || argument === "--json" || argument.startsWith("--json=")) {
 			activeArrayLeaf = undefined;
 			const raw = argument.startsWith("--json=") ? argument.slice("--json=".length) : argv[++index];
 			if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-			const source = await readArgumentSource(raw, options);
+			const source = isArgumentSource(raw) ? yield raw : undefined;
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(source?.text ?? raw);
@@ -817,7 +825,7 @@ export async function parseToolArgs(
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
 		const raw = inline ?? argv[++index];
 		if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-		const source = await readArgumentSource(raw, options);
+		const source = isArgumentSource(raw) ? yield raw : undefined;
 		insertValue(
 			overrides,
 			leaf.path,
@@ -834,6 +842,33 @@ export async function parseToolArgs(
 	const materialized = materializeJsonValue(output);
 	if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
 	return materialized;
+}
+
+/** Bind shell arguments entirely from a JSON schema, reading each `-` or `@FILE` source they name. */
+export async function parseToolArgs(
+	schema: unknown,
+	argv: string[],
+	options: ToolCliParseOptions,
+): Promise<Record<string, unknown>> {
+	const binding = bindToolArgs(schema, argv);
+	let step = binding.next();
+	while (!step.done) step = binding.next(await readArgumentSource(step.value, options));
+	return step.value;
+}
+
+/**
+ * Whether `argv` is a complete call of `schema` from its literal words alone: a help request, or a
+ * command line whose flags are all known, whose values have their schema types, that sets every
+ * required argument, and that names no argument source (`-`, `@FILE`) whose content it does not
+ * state. Reads nothing; fails closed.
+ */
+export function isLiteralToolArgv(schema: unknown, argv: string[]): boolean {
+	if (requestsToolHelp(argv)) return true;
+	try {
+		return bindToolArgs(schema, argv).next().done === true;
+	} catch {
+		return false;
+	}
 }
 
 function errorResult(name: string, message: string, exitCode: number): ToolCliResult {

@@ -3,10 +3,11 @@
  *
  * Hosts with a form surface (`ui.formDialog`: the interactive TUI, ACP, RPC)
  * render the form whole; every other host walks its named fields one prompt
- * at a time through `select`/`input`/`editor`, each prompt
- * titled with the form text around its field and then its question. The model
- * receives the submitted form data as JSON. Outside plan mode a configurable
- * timeout submits the form's preselected values.
+ * at a time through `select`/`input`/`editor`, each titled with the form text
+ * around its field and then its question. The model receives the submitted
+ * form data as JSON. Outside plan mode a timeout submits its held answers.
+ * `preapprove` optionally offers a native Approve once action for exactly one
+ * direct foreground Bash call with an identical command, timeout and pty.
  */
 
 import { type as arkType } from "@oh-my-pi/omptype";
@@ -62,6 +63,7 @@ import { vocalizer } from "../tts/vocalizer";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
+import { localApprovalAborted, type LocalApprovalDialogOptions } from "./local-approval";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 /** Returned to a headless fork's model instead of aborting its run. */
@@ -80,6 +82,7 @@ const TIMEOUT_DETECTION_TOLERANCE_MS = 1_000;
 
 const askSchema = arkType({
 	html: arkType("string").describe("one HTML <form>"),
+	"preapprove?": arkType({ command: "string", "timeout?": "number", "pty?": "boolean" }),
 });
 
 export type AskParams = typeof askSchema.infer;
@@ -672,26 +675,36 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		try {
 			if (extensionUi.formDialog) {
 				const formDialog = extensionUi.formDialog.bind(extensionUi);
-				answered = await untilAborted(dialogSignal, () =>
-					formDialog(html, {
+				answered = await untilAborted(dialogSignal, () => {
+					const options: LocalApprovalDialogOptions = {
 						timeout,
 						signal: dialogSignal,
 						acceptImages: true,
-						onAbandon: partial => {
+						onAbandon: (partial: ExtensionFormDialogResult) => {
 							given = partial;
 						},
-					}),
-				);
+					};
+					if (params.preapprove && context.approvalBroker) {
+						context.approvalBroker.locals.form(options, params.preapprove, this.session, context);
+					}
+					options[localApprovalAborted] = () => context.approvalBroker?.locals.cancel();
+					return formDialog(html, options).finally(() => context.approvalBroker?.locals.close());
+				});
 			} else {
 				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
 			}
 		} catch (error) {
+			context.approvalBroker?.locals.cancel();
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
 			throw error;
 		}
-		if (!answered) return cancelAsk();
+		if (!answered) {
+			context.approvalBroker?.locals.cancel();
+			return cancelAsk();
+		}
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
+			context.approvalBroker?.locals.cancel();
 			return {
 				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
 				details: { answers: [], timedOut: true },

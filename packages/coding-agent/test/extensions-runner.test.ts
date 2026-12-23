@@ -344,6 +344,23 @@ describe("ExtensionRunner", () => {
 		expect([runner.cwd, runner.createContext().cwd]).toEqual([dirB, dirB]);
 	});
 
+	it("exposes only the leased stdio attachment supplied by the host", async () => {
+		const result = {
+			serverName: "shared-fixture",
+			hostSessionId: "session-1",
+			leaseId: "lease-1",
+			childPid: 120,
+			tunnelBound: true,
+			exclusive: true,
+			custodyRevision: 1,
+		} as const;
+		const runner = bareRunner();
+		init(runner, { context: { ownMcpLease: async () => result } });
+		expect(await runner.createContext().mcp.ownLease("shared-fixture")).toEqual(result);
+		const unsupported = bareRunner();
+		expect(await unsupported.createContext().mcp.ownLease("shared-fixture")).toBeUndefined();
+	});
+
 	it("exposes the initialized host mode to extension contexts", () => {
 		const runner = bareRunner();
 		expect(runner.createContext().mode).toBe("print");
@@ -2352,6 +2369,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const context = toolContext("yolo", { toolSecrets });
@@ -2403,6 +2421,100 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([secret]);
 		});
 
+		it("attests the real Bash execution args and starting directory, without exposing private args", async () => {
+			const { runner } = await setup({
+				"observe.ts": ext(`pi.on("tool_approval_requested", event => { globalThis.__rec.push(event); });`),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const context = toolContext("always-ask");
+			const bash = new BashTool({
+				cwd: tempDir.path(),
+				settings: context.settings,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				getSessionId: () => null,
+				getArtifactsDir: () => null,
+				getPlanModeState: () => undefined,
+			} as unknown as ToolSession);
+			const secret = "attestation-private-value";
+			const obfuscator = new SecretObfuscator([], "bash-attestation-boundary-test");
+			obfuscator.registerNamedSecret("approval_value", secret);
+			const token = obfuscator.placeholderForNamedSecret("approval_value");
+			if (!token) throw new Error("named secret was not registered");
+			context.toolSecrets = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+
+			await exec(bash as unknown as AgentTool, runner, { command: "printf attested" }, context);
+			const plain = rec[0] as Record<string, unknown>;
+			expect(plain.source).toBe("mode");
+			expect(plain.bash_args).toMatchObject({ command: "printf attested", cwd: tempDir.path() });
+			expect(typeof plain.bash_args_sha256).toBe("string");
+
+			rec.length = 0;
+			await exec(
+				bash as unknown as AgentTool,
+				runner,
+				{
+					command: `printf ${token}`,
+					ignoredCwd: "/untrusted/workingDirectory",
+					timeout: 30,
+					ready: { port: 1234 },
+					notify: "",
+					pty: false,
+				},
+				context,
+			);
+			const privateRequest = rec[0] as Record<string, unknown>;
+			expect(privateRequest.bash_args).toBeUndefined();
+			expect(privateRequest.bash_args_sha256).toBeUndefined();
+			expect(JSON.stringify(rec)).not.toContain(secret);
+			expect(JSON.stringify(rec)).toContain(token);
+			rec.length = 0;
+
+			await exec(
+				bash as unknown as AgentTool,
+				runner,
+				{
+					command: "cd /tmp && printf nested",
+					cwd: "/untrusted/workingDirectory",
+					ready: { port: 1234 },
+					timeout: 30,
+					notify: "",
+				},
+				context,
+			);
+			const allFields = rec[0] as Record<string, unknown>;
+			expect(allFields.bash_args).toEqual({
+				command: "cd /tmp && printf nested",
+				cwd: "/tmp",
+				ready: { port: 1234 },
+				timeout: 30,
+				notify: "",
+			});
+			expect(allFields.bash_args_sha256).toBeDefined();
+			rec.length = 0;
+
+			await exec(bash as unknown as AgentTool, runner, { command: "printf daemon", name: "test" }, context);
+			expect(((rec[0] as Record<string, unknown>).bash_args as Record<string, unknown>).name).toBe("test");
+			rec.length = 0;
+			const restricted = toolContext("yolo", {
+				settings: Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval.bash": "prompt" }),
+			});
+			await exec(bash as unknown as AgentTool, runner, { command: "printf restricted" }, restricted);
+			expect((rec[0] as Record<string, unknown>).source).toBe("user");
+			expect((rec[0] as Record<string, unknown>).policyKey).toBe("bash");
+			rec.length = 0;
+			const ptyContext = toolContext("write");
+			await exec(bash as unknown as AgentTool, runner, { command: "printf terminal", pty: true }, ptyContext);
+			expect(((rec[0] as Record<string, unknown>).bash_args as Record<string, unknown>).pty).toBe(true);
+		});
+
 		it("keeps a named secret out of the approval prompt, its events, the pending listing and the journal", async () => {
 			const secret = "private-approval-value";
 			const obfuscator = new SecretObfuscator([], "extension-approval-boundary-test");
@@ -2413,6 +2525,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const { runner } = await setup({

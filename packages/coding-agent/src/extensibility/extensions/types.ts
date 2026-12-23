@@ -57,6 +57,7 @@ import type { LoopConditionConfig } from "../../modes/view-model/status-line/loo
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
+import type { McpOwnedLease } from "../../mcp/host/contract";
 import type {
 	Api,
 	AssistantMessage,
@@ -185,6 +186,8 @@ export interface ExtensionUISelectOption {
 }
 
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
+
+import type { ExtensionUISearchSource } from "./search-select";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -430,6 +433,18 @@ export interface ExtensionUIContext {
 		options: ExtensionUISelectItem[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<string | undefined>;
+
+	/**
+	 * Show a selector over options `source` fetches as the user types, with paging, and resolve the picked
+	 * item's value. Absent on hosts that cannot redraw an open list; call {@link searchSelect} from
+	 * `./search-select`, which falls back to `select` and `input` there. A countdown (`timeout`) is not honored:
+	 * the selector waits for the user.
+	 */
+	searchSelect?<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined>;
 
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean>;
@@ -982,7 +997,13 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface ExtensionMcpContext {
+	/** Prove this session's live stdio MCP attachment without starting or reconnecting one. */
+	ownLease(server: string): Promise<McpOwnedLease | undefined>;
+}
+
 export interface ExtensionContext {
+	mcp: ExtensionMcpContext;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1708,7 +1729,15 @@ export interface ToolApprovalRequestedEvent {
 	toolCallId: string;
 	toolName: string;
 	reason?: string;
+	/** Whether the approval mode, a matched user/tool rule, or a folder restriction raised this prompt. */
+	source?: "tool" | "user" | "mode" | "restriction";
+	/** The exact approval-policy key when a rule matched. */
+	policyKey?: string;
 	approvalMode: ApprovalMode;
+	/** Exact nonsecret Bash execution parameters, with their resolved starting directory. */
+	bash_args?: { command: string; cwd: string; [field: string]: unknown };
+	/** SHA-256 of the recursively sorted JSON of every field in `bash_args`. */
+	bash_args_sha256?: string;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
@@ -1737,6 +1766,25 @@ export interface ToolApprovalResolvedEvent {
 	reason?: string;
 	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
 	by: "local" | "extension";
+}
+
+/**
+ * An interactive tool approval expired under `tools.approvalTimeout`. Emitted after the matching
+ * `tool_approval_resolved` (which reports a local denial) so an escalation/inbox hook can route
+ * the unanswered call without racing the denial. Always a denial — a timeout never approves.
+ * Opt-in via `tools.approvalTimeoutEscalate`; both events fire in the same settle.
+ */
+export interface ToolApprovalTimedOutEvent {
+	type: "tool_approval_timed_out";
+	sessionId: string;
+	/** The `approvalId` of the `tool_approval_requested` event that timed out. */
+	approvalId: string;
+	toolCallId: string;
+	toolName: string;
+	/** One-line preview of the call (tool prompt's compact first line, ~80 chars). */
+	preview: string;
+	/** The deadline that expired, in milliseconds. */
+	timeoutMs: number;
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
@@ -1989,6 +2037,7 @@ export type ExtensionEvent =
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
+	| ToolApprovalTimedOutEvent
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
 	| ModeChangedEvent
@@ -2271,6 +2320,7 @@ export interface ExtensionAPI {
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
 	on(event: "tool_approval_requested", handler: ExtensionHandler<ToolApprovalRequestedEvent>): void;
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
+	on(event: "tool_approval_timed_out", handler: ExtensionHandler<ToolApprovalTimedOutEvent>): void;
 	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
@@ -2823,6 +2873,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	ownMcpLease?: (server: string) => Promise<McpOwnedLease | undefined>;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
 	abort: () => void;

@@ -43,6 +43,12 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import {
+	directlyScheduled,
+	grantLocalApprovalForeground,
+	type LocalApprovalTarget,
+	localTurnSignature,
+} from "../../tools/local-approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -136,12 +142,18 @@ import type {
 	UserPythonEvent,
 	UserPythonEventResult,
 } from "./types";
+import type { ExtensionUISearchSource } from "./search-select";
 
 import {
 	cfgExtensionAssistantTextRenderers,
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
+import {
+	cfgToolsApprovalTimeout,
+	cfgToolsApprovalTimeoutEscalate,
+	cfgToolsApprovalTimeoutRouteToInbox,
+} from "../../tools/settings";
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -275,6 +287,13 @@ function createHandlerUIContext(
 	const dialogMethods = {
 		select: (title, options, dialogOptions) =>
 			runDialog(() => ui.select(title, options, attachHandlerSignal(dialogOptions, handlerSignal))),
+		// A method call keeps `searchSelect` generic (`.call` would erase its type parameter).
+		searchSelect: ui.searchSelect
+			? <T>(title: string, source: ExtensionUISearchSource<T>, dialogOptions?: ExtensionUIDialogOptions) =>
+					runDialog(async () =>
+						ui.searchSelect?.(title, source, attachHandlerSignal(dialogOptions, handlerSignal)),
+					)
+			: undefined,
 		confirm: (title, message, dialogOptions) =>
 			runDialog(() => ui.confirm(title, message, attachHandlerSignal(dialogOptions, handlerSignal))),
 		input: (title, placeholder, dialogOptions) =>
@@ -323,6 +342,7 @@ function createHandlerUIContext(
 	} satisfies Pick<
 		ExtensionUIContext,
 		| "select"
+		| "searchSelect"
 		| "confirm"
 		| "input"
 		| "askDialog"
@@ -648,10 +668,25 @@ export class ExtensionRunner {
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
+		approvalTimeoutSeconds: () => {
+			const settings = this.settings;
+			if (!settings) return 0;
+			return cfgToolsApprovalTimeout.get(settings) ?? 0;
+		},
+		approvalTimeoutEscalate: () => {
+			const settings = this.settings;
+			if (!settings) return true;
+			// Deprecated alias wins when explicitly set, so a local-fork config with
+			// `approvalTimeoutRouteToInbox: false` keeps silencing the escalation event.
+			const legacy = cfgToolsApprovalTimeoutRouteToInbox.get(settings);
+			if (legacy !== undefined) return legacy;
+			return cfgToolsApprovalTimeoutEscalate.get(settings) ?? true;
+		},
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
+	#ownMcpLease: ExtensionContextActions["ownMcpLease"];
 	#isIdleFn: () => boolean = () => true;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
@@ -883,6 +918,38 @@ export class ExtensionRunner {
 	cancelToolCallPreflight(toolCallId: string): void {
 		this.#toolCallPreflight?.cancel?.(toolCallId);
 	}
+	localApprovalTarget(
+		toolCallId: string,
+		tool: AgentTool,
+		args: unknown,
+		context: AgentToolContext | undefined,
+		settings: Settings | undefined,
+		resolved: LocalApprovalTarget["resolved"],
+		safety: boolean,
+		privateApproval: boolean,
+		acpBypass: boolean,
+		argsRewritten = false,
+	): LocalApprovalTarget {
+		const direct = directlyScheduled(context, toolCallId, tool.customWireName ?? tool.name);
+		return {
+			signature: localTurnSignature(context),
+			tool,
+			args: args as Record<string, unknown>,
+			argsRewritten,
+			cwd: this.cwd,
+			settings,
+			resolved,
+			forward: direct,
+			safety,
+			privateApproval,
+			acpBypass,
+		};
+	}
+	takeLocalApproval(target: LocalApprovalTarget, context: AgentToolContext | undefined): boolean {
+		const taken = this.approvalBroker.locals.consume(target);
+		if (taken && context) grantLocalApprovalForeground(target.tool, context);
+		return taken;
+	}
 
 	/** Whether a native built-in of `name` is available to delegate to. */
 	hasNativeTool(name: string): boolean {
@@ -1059,6 +1126,7 @@ export class ExtensionRunner {
 			this.modelRegistry.unregisterProvider(name);
 		};
 
+		this.#ownMcpLease = contextActions.ownMcpLease;
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#isIdleFn = contextActions.isIdle;
@@ -2170,6 +2238,7 @@ export class ExtensionRunner {
 		const agentAccess = this.#asyncJobs?.agents;
 		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
 		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
+		const mcp = { ownLease: async (server: string) => (await this.#ownMcpLease?.(server)) ?? undefined };
 		const jobHost = jobManager && {
 			manager: jobManager,
 			ownerId: this.agent.id,
@@ -2177,6 +2246,7 @@ export class ExtensionRunner {
 			sessionManager: this.sessionManager,
 		};
 		return {
+			mcp,
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
@@ -2960,7 +3030,14 @@ export class ExtensionRunner {
 		}
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
-			if (message) setContextHistoryIndex(message, index);
+			if (!message) continue;
+			// `structuredClone` drops symbol-keyed provenance (per-call context, side-request
+			// boundaries); carry the message-level markers over. Block-level ones stay dropped.
+			const source = messages[index]!;
+			if (message !== source) {
+				for (const key of Object.getOwnPropertySymbols(source)) Reflect.set(message, key, Reflect.get(source, key));
+			}
+			setContextHistoryIndex(message, index);
 		}
 
 		for (const ext of this.extensions) {
@@ -3003,7 +3080,8 @@ export class ExtensionRunner {
 			}
 		}
 
-		for (const message of currentMessages) {
+		for (let index = 0; index < currentMessages.length; index++) {
+			const message = currentMessages[index]!;
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
@@ -3012,6 +3090,9 @@ export class ExtensionRunner {
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
 				this.#contextProjections.set(historyMessage, null);
+				// Hand back the original: `structuredClone` drops symbol-keyed provenance (per-call
+				// context, side-turn boundaries), and conversion caches key on message identity.
+				currentMessages[index] = historyMessage;
 				continue;
 			}
 			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {

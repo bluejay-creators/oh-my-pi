@@ -84,7 +84,7 @@ A tool mounted as a session command (`isMountableAsToolCommand`) is a command of
 - `@FILE` and `-` merge a JSON object, or bind their text to the next positional (`-` reads stdin);
 - `--help` prints the schema-derived usage.
 
-A usage error exits `2`; the tool's own failure exits `1`. Each invocation is recorded on the result as `details.toolCommands` (partial and final results), in invocation order. A line naming a tool command stays on the embedded engine even when a client terminal is available, and `pty: true` refuses it (`<name> is a session tool command and cannot run in a PTY; run it without \`pty\`.`). A line made only of tool commands — joined by `;`, `&&`, `||`, `|`, `|&`, or newlines, with no redirection, expansion, or substitution — passes the outer bash approval gate; each tool is approved on its own tier and `tools.approval.<tool>` policy when it runs. Image blocks a tool returns reach the shell as kitty graphics on stdout, and the output pipeline decodes terminal graphics from any command into attached images plus `Image saved: <path>` link lines.
+A usage error exits `2`; the tool's own failure exits `1`. Each invocation is recorded on the result as `details.toolCommands` (partial and final results), in invocation order. A line naming a tool command stays on the embedded engine even when a client terminal is available, and `pty: true` refuses it (`<name> is a session tool command and cannot run in a PTY; run it without \`pty\`.`). A line that is one tool command with literal arguments that fit its schema passes the outer bash approval gate; the tool is approved on its own tier and `tools.approval.<tool>` policy when it runs. Any operator (`;`, `&&`, `||`, `|`, newlines), redirection, assignment, expansion (including globs, braces and `~`), unknown flag or `-`/`@FILE` argument source keeps the normal bash gate, even between tool commands. Image blocks a tool returns reach the shell as kitty graphics on stdout, and the output pipeline decodes terminal graphics from any command into attached images plus `Image saved: <path>` link lines.
 
 ## Outputs
 
@@ -156,7 +156,7 @@ bash:
 - `deny` and `prompt` check the complete command and each shell command segment (first matching restriction per segment, with `deny` taking precedence over `prompt` across segments). A rule such as `match: "rm -rf *"` therefore catches `cd /tmp && rm -rf build` and `curl http://example.com; rm -rf build` even when `curl *` matches an earlier `prompt` rule. Operator `deny` rules in `Settings.grantAuthority()` also outrank project-layer rules.
 - Both `bash.patterns` and `bashInterceptor.patterns` support [path-scoped entries](../settings.md#path-scoped-arrays) (`{ path, patterns: [...] }`), allowing repository-specific command rules to live directly in `~/.omp/agent/config.yml`.
 - Leading `KEY=VALUE` assignments on `allow` rules are stripped only when the variable name exactly matches an entry in `bash.allowedEnvVars` or the rule's optional `env: [...]` list (no wildcards). `deny` and `prompt` rules check segments with and without leading bare `KEY=VALUE` assignments, so `FOO=1 rm -rf build` still hits `match: "rm -rf *"`. Wrapper commands such as `env FOO=1 rm -rf build` are not unwrapped.
-- A line made only of [tool commands](#tool-commands) runs no program, so `bash.patterns` (and critical command patterns) are not matched against it: the text after a tool name is that tool's arguments. Gate those tools with `tools.approval.<tool>` instead. A line that mixes tool commands with any other command is checked as usual.
+- A line that is one [tool command](#tool-commands) with literal, schema-valid arguments runs no program, so `bash.patterns` (and critical command patterns) are not matched against it: the text after a tool name is that tool's arguments. Gate those tools with `tools.approval.<tool>` instead. Every other line is checked as usual, including several tool commands joined by operators and a tool command whose arguments the shell expands or that read a `-` or `@FILE` source.
 - Project (`.omp/config.yml`) and `--config` overlay `bash.patterns` lists are prepended ahead of the global `config.yml` list, so repository-local rules extend your global policy without replacing it.
 
 Use this setting for safety and user control. It remains useful for commands with no appropriate replacement tool, such as destructive removal, network access, deployment scripts, or project-specific scripts.
@@ -178,6 +178,33 @@ bashInterceptor:
 ```
 
 An interceptor rule only applies when its `tool` is available in the current session. If `read` is disabled, a `cat` rule targeting `read` does not block the Bash call. This makes the interceptor a best-effort capability preference rather than an execution-security boundary.
+
+#### `allowIntent`: explicit-intent escape hatch
+
+Set `allowIntent: true` on a rule to opt it into an explicit escape hatch. When the **original** command carries a non-empty intent marker — a leading `INTENT="<reason>"` environment assignment or a trailing `# intent: <reason>` comment — that rule is skipped. Other rules still apply. The bypass suppresses only the redirect: the standard approval pipeline (`tools.approvalMode`, `bash.patterns`, `tools.approval.<tool>`) still runs, so a bypassed command in an always-ask session still prompts. An empty reason (`INTENT=""`, `INTENT="   "`, `# intent:` or `# intent:  `) does not bypass. The default is `false`: no rule bypasses unless explicitly opted in.
+
+```yaml
+bashInterceptor:
+  enabled: true
+  patterns:
+    - pattern: '^\s*cat\s+'
+      tool: read
+      message: "Use the read tool instead."
+      allowIntent: true
+```
+
+```bash
+# Intercepted (no intent marker):
+cat package.json
+# Bypassed (explicit non-empty intent; still subject to approval rules):
+INTENT="need raw bytes" cat package.json
+cat package.json # intent: compare against a saved copy
+# Still intercepted (empty reason):
+INTENT="" cat package.json
+cat package.json # intent:
+```
+
+Because candidates strip both leading env assignments and trailing comments, a plain anchored regex cannot distinguish the marker — `allowIntent` looks at the unstripped original command instead.
 
 The built-in default rules route common operations such as `cat` to `read`, `rg` to `grep`, in-place `sed` to `edit`, shell redirection to `write`, and unmanaged services/watchers to named `bash` service mode. See `DEFAULT_BASH_INTERCEPTOR_RULES` in `packages/coding-agent/src/exec/settings.ts` for the complete list. Project and `--config` overlay `bashInterceptor.patterns` entries are prepended ahead of the global list (or `DEFAULT_BASH_INTERCEPTOR_RULES` when the global config leaves `bashInterceptor.patterns` unset). A global list of only path-scoped entries keeps the built-in rules after its own, so prepending onto it keeps them too.
 
@@ -275,8 +302,7 @@ Choose the setting by the desired outcome:
   - Validates the hoisted working directory with `fs.stat()`.
   - May allocate and write artifact files for full local output (`bash`) and minimizer-preserved raw output (`bash-original`).
   - `scheme://` paths are served per operation by `InternalUrlFilesystem`: file-backed schemes redirect to their backing files (writes only for mutable file-written schemes such as `local://`, within the approved tier); rendered resources are read-only; `realpath`/`readlink` print the physical backing path of file-backed URLs.
-  - A redirect to a handler-written URL (`: > proc://<id>/kill`, `echo hi > agent://<id>`, `cfg://`, `ssh://`, …) opens a write-only handle; on close its bytes (UTF-8 only) reach the scheme's handler as one write, as with the `write` tool. The handler's answer (or refusal reason) is appended to the result as a notice; a refusal also fails the close, so the command exits non-zero. Appends (`>>`) are refused except for the `proc://`, `out://`, and `agent://` channels that hold no content, since a handler write replaces its target.
-  - A redirect to `out://` (`printf '…' > out://`) opens a write-only handle; on close its text becomes a reply shown to the user as assistant prose after the call. Replies ride every progress frame and the result as `details.replies`, so the transcript draws each once, live and on rebuild. They are accepted only while the call waits on the command (a backgrounded job's writes fail), and a reply past 64 KiB fails with `EFBIG` and is dropped whole.
+  - A redirect to a handler-written URL (`: > proc://<id>/kill`, `echo hi > agent://<id>`, `cfg://`, `ssh://`, …) opens a write-only handle; on close its bytes (UTF-8 only) reach the scheme's handler as one write, as with the `write` tool. The handler's answer (or refusal reason) is appended to the result as a notice; a refusal also fails the close, so the command exits non-zero. Appends (`>>`) are refused except for the `proc://` and `agent://` channels that hold no content, since a handler write replaces its target.
 - Subprocesses / native bindings / client terminal
   - Non-PTY local execution uses native shell execution via `@oh-my-pi/pi-natives` (`Shell.run()` or `executeShell()`).
   - PTY uses native `PtySession.start()`.
@@ -319,7 +345,7 @@ Choose the setting by the desired outcome:
   - matched command -> `ToolError` with `Blocked: <rule.message>` and the original command.
   - invalid interceptor regexes are silently skipped by `compileRules()`.
 - Internal URL filesystem:
-  - failures surface inside the command as errno results: missing entries `ENOENT`, writes to immutable schemes, non-write mutations (`rm`, `mkdir`, …) of handler-owned schemes, and `out://` writes when `out.enabled` is off `EROFS`, appends to replace-only handler URLs and non-UTF-8 handler payloads `EINVAL`, oversize `out://` replies `EFBIG`, schemes above the approved tier `EACCES`, cross-scheme renames/links `EXDEV`, containment escapes `EACCES`. External programs started in a URL working directory fail instead of running on the host.
+  - failures surface inside the command as errno results: missing entries `ENOENT`, writes to immutable schemes, non-write mutations (`rm`, `mkdir`, …) of handler-owned schemes `EROFS`, appends to replace-only handler URLs and non-UTF-8 handler payloads `EINVAL`, schemes above the approved tier `EACCES`, cross-scheme renames/links `EXDEV`, containment escapes `EACCES`. External programs started in a URL working directory fail instead of running on the host.
 - Execution:
   - non-zero exit -> returned tool result marked `isError`, with `details.exitCode` and text ending in `[exit code <n>]`.
   - missing exit code -> thrown `ToolError` with `[missing exit status]`.

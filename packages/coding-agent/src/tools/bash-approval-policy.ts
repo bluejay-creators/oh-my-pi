@@ -83,7 +83,7 @@ const SHELL_STATEFUL_COMMANDS = new Set([
 	"zstyle",
 ]);
 
-const POSIX_SHELLS = new Set([
+export const POSIX_SHELLS = new Set([
 	"sh",
 	"bash",
 	"zsh",
@@ -310,7 +310,7 @@ export function bashApprovalDialect(shell: string | undefined): "bash" | "zsh" |
 	return ZSH_SHELL_RE.test(shell) ? "zsh" : "bash";
 }
 
-function commandBasename(executable: string): string {
+export function commandBasename(executable: string): string {
 	const base = executable.slice(Math.max(executable.lastIndexOf("/"), executable.lastIndexOf("\\")) + 1);
 	return base.replace(/\.exe$/i, "");
 }
@@ -388,6 +388,11 @@ function scanOptionFlags(
 	return false;
 }
 
+/** Index of the actual executable past ordinary launchers, for argv-scoped approval matching. */
+export function executionTargetIndex(argv: readonly string[], globWordIndices?: readonly number[]): number | "reject" {
+	return unwrapLauncherIndex(argv, globWordIndices && new Set(globWordIndices));
+}
+
 function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
 	let offset = 0;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
@@ -450,6 +455,8 @@ function hasGitReinterpretableArg(
 			break;
 		}
 		if (GIT_GLOBAL_VALUE_OPTS.has(arg)) {
+			// The value picks the repository, and so its config, before any subcommand runs.
+			if (globIndices?.has(i + 1)) return true;
 			i++;
 			continue;
 		}
@@ -604,6 +611,70 @@ function hasPwshReinterpretableArg(
 		if (barePositionalRunsCommand) return true;
 	}
 	return false;
+}
+
+/** A word the analyzer could leave raw that is still plain text: no quotes, globs, braces, tilde or `$`. */
+const PLAIN_WORD_RE = /^[A-Za-z0-9_@%+=:,./-]+$/u;
+/**
+ * A word whose only expansions are plain parameters inside double quotes (`"$NAME"`, `"${NAME}"`,
+ * also amid quoted or plain text). Such an expansion yields exactly one word: no field splitting,
+ * no globbing, and nothing runs. Unquoted parameters, `${NAME...}` operators, special and
+ * positional parameters, substitutions and backslashes do not match.
+ */
+const QUOTED_PARAMETER_WORD_RE =
+	/^(?:[A-Za-z0-9_@%+=:,./-]|"(?:[^"\\`$]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])|\$\{[A-Za-z_][A-Za-z0-9_]*\})*")+$/u;
+const PARAMETER_NAME_RE = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/gu;
+const PARAMETER_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/gu;
+
+/**
+ * Returns `true` when a single simple command is literal except for plain double-quoted parameters in
+ * its arguments, so an `allow` rule may vouch for it. The command word stays literal; it is not a shell,
+ * interpreter, launcher or state-changing builtin; it is not a `git push`; there are no leading
+ * assignments; and `IFS` is never tolerated. The words are judged as the program sees them, quotes
+ * removed and each parameter an unknown value: a parameter word that starts with a dash or with the
+ * parameter could be any option, and one that reaches a reinterpreting option or a subcommand position
+ * (`git "pu${X}"`) is refused like an unquoted glob there. The caller must still let every `deny`/`prompt`
+ * rule that matches outrank the `allow`.
+ */
+export function isQuotedParameterAllowEligible(simple: ApprovalSimpleCommand): boolean {
+	if (simple.expansionFree || simple.assignNames.length > 0 || simple.argv.length < 2) return false;
+	const [executable, ...args] = simple.argv as [string, ...string[]];
+	if (!PLAIN_WORD_RE.test(executable)) return false;
+	const commandName = commandBasename(executable);
+	if (
+		SHELL_STATEFUL_COMMANDS.has(commandName) ||
+		SHELL_INTERPRETER_COMMANDS.has(commandName) ||
+		Object.hasOwn(LAUNCHERS, commandName.toLowerCase()) ||
+		commandName === "eval" ||
+		commandName === "xargs"
+	) {
+		return false;
+	}
+	// The analyzer leaves a word that holds an expansion raw, quotes included; decode it, with each
+	// parameter as `*`, and mark it like an unquoted glob: a word whose value the line does not state.
+	const decoded: string[] = [executable];
+	const unknownWordIndices = [...simple.globWordIndices];
+	for (const [index, word] of args.entries()) {
+		if (PLAIN_WORD_RE.test(word)) {
+			decoded.push(word);
+			continue;
+		}
+		if (!QUOTED_PARAMETER_WORD_RE.test(word)) return false;
+		const text = word.replaceAll('"', "");
+		let carriesParameter = false;
+		for (const [, name] of text.matchAll(PARAMETER_NAME_RE)) {
+			if (name === "IFS") return false;
+			carriesParameter = true;
+		}
+		if (carriesParameter) {
+			if (text.startsWith("-") || text.startsWith("$")) return false;
+			unknownWordIndices.push(index + 1);
+		}
+		decoded.push(text.replace(PARAMETER_RE, "*"));
+	}
+	if (unknownWordIndices.length === simple.globWordIndices.length) return false;
+	if (commandName === "git" && decoded.includes("push")) return false;
+	return !hasReinterpretableExecutionArg(decoded, unknownWordIndices);
 }
 
 /** Returns `true` when an `&&` clause is a strictly literal, non-stateful simple command eligible for per-clause `allow`. */
