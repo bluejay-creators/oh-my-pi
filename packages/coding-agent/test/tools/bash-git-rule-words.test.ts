@@ -48,6 +48,9 @@ describe("git -C * <subcommand> rules", () => {
 			"git -C /r -c a.b=c push",
 			'git -C "$D" stash push',
 			"git -C * stash push",
+			// A variable set in front of git can change what the subcommand does.
+			"NAME=value git -C /r stash push",
+			"A=1 NAME='two words' git -C /r diff push",
 			// These subcommands run a command given as an argument.
 			"git -C /r submodule foreach git push",
 			"git -C /r rebase -x 'git push' main",

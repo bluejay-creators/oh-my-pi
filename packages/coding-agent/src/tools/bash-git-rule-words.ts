@@ -40,6 +40,8 @@ export function ruleNamesOtherGitSubcommand(pattern: string, simple: ApprovalSim
 	const named = GIT_OPTIONS_RULE_RE.exec(pattern)?.[1];
 	if (!named || !RULE_SUBCOMMANDS.has(named)) return false;
 	if (!simple?.expansionFree) return false;
+	// A variable set in front of git can make a data-only subcommand run something.
+	if (simple.assignNames.length > 0) return false;
 	// An unquoted glob up to the subcommand can expand to several words and move it.
 	if (simple.globWordIndices.some(index => index <= 3)) return false;
 	const [executable, option, , subcommand] = simple.argv;
