@@ -22,6 +22,7 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
+import { logger } from "@oh-my-pi/pi-utils";
 import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../../src/mcp/types";
 import type { ToolSession } from "../../src/tools";
@@ -1290,6 +1291,69 @@ describe("bash.patterns argv rules", () => {
 		expect(bashApproval("make test", rules)).toEqual(ALLOW);
 		expect(bashApproval("CI=1 make test", rules)).toEqual(ALLOW);
 		expect(bashApproval("PATH=/tmp make test", rules)).toBe("exec");
+	});
+
+	it("applies a git deny past global options, a path and other deleted refs", () => {
+		const push = ["git", "push", "**"];
+		const branch = ["git", "branch", "-D", "main"];
+		const rules = argvRules(
+			{ argv: push, approval: "deny" },
+			{ argv: branch, approval: "prompt" },
+			{ match: "*", approval: "allow" },
+		);
+		for (const command of [
+			"git -C /r push",
+			"/usr/bin/git push",
+			"ls; git -C /r push",
+			"cd /r && /usr/bin/git push",
+		]) {
+			expect(bashApproval(command, rules)).toEqual(denied(label(push)));
+			expect(bashApproval(command, { ...rules, "bash.allowCompoundCommands": true })).toEqual(denied(label(push)));
+		}
+		expect(bashApproval("git -C /r branch -D topic main", rules)).toEqual(prompted(label(branch)));
+		expect(bashApproval("git -C /r stash push", rules)).toEqual(ALLOW);
+		// `a b` is one word, not two.
+		expect(bashApproval("git -C /r branch -D 'x main'", rules)).toEqual(ALLOW);
+		expect(bashApproval("git -C /r push", argvRules({ argv: ["rm", "**"], approval: "deny" }))).toBe("exec");
+	});
+
+	it("allows exactly the words it lists, not a config read with more options", () => {
+		const read = ["git", "config", "--get", "*"];
+		expect(bashApproval("git config --get a.b", argvRules({ argv: read, approval: "allow" }))).toEqual(ALLOW);
+		expect(bashApproval("git config --bool --get a.b", argvRules({ argv: read, approval: "allow" }))).toBe("exec");
+	});
+
+	it("judges a long command against many argv rules without a delay", () => {
+		const many = Array.from({ length: 300 }, (_, i): ArgvRule => ({
+			argv: ["tool", `verb-${i}`, "**"],
+			approval: "deny",
+		}));
+		const started = performance.now();
+		expect(
+			bashApproval(`git commit -m '${"many words ".repeat(6_000)}'; tool verb-299 x`, argvRules(...many)),
+		).toEqual(denied(label(["tool", "verb-299", "**"])));
+		expect(performance.now() - started).toBeLessThan(2_000);
+	});
+
+	it("warns once about a rule it ignores", () => {
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			for (const rule of [
+				{ argv: ["rm", "**", "warned-1"], approval: "deny" },
+				{ argv: ["rm", "warned-2"], match: "rm warned-2", approval: "deny" },
+			] satisfies ArgvRule[]) {
+				warn.mockClear();
+				bashApproval("ls", argvRules(rule));
+				bashApproval("ls -l", argvRules(rule));
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0]![0]).toContain("Ignoring a bash.patterns rule");
+			}
+			warn.mockClear();
+			bashApproval("ls", argvRules({ argv: ["rm", "**"], approval: "deny" }));
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("ignores malformed argv rules", () => {
