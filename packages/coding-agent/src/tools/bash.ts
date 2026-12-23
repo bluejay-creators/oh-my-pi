@@ -111,6 +111,7 @@ import {
 	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
+import { plainGitConfigRead, ruleNamesOtherGitSubcommand } from "./bash-git-rule-words";
 import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
 	extractLeadingCdTarget,
@@ -538,6 +539,8 @@ function simpleCommandAllowsRule(
 	) {
 		return true;
 	}
+	const plainRead = plainGitConfigRead(simple);
+	if (plainRead !== undefined && commandMatchesBashApprovalPattern(plainRead, rule.match)) return true;
 	if (!hasLeadingEnv) return false;
 	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
@@ -646,7 +649,8 @@ function matchAllowOrRestrictionRule(
 	return rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
+			: !ruleNamesOtherGitSubcommand(rule.match, simple) &&
+				commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
 	);
 }
 

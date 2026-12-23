@@ -216,6 +216,8 @@ bash:
 
 Because a name-only allowlist permits any value for that variable, list only benign build/test variables; never list execution-controlling variables (`PATH`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `GIT_SSH_COMMAND`, `GOFLAGS`, `RUSTC_WRAPPER`, `CARGO_TARGET_<triple>_RUNNER`, and similar `*_RUNNER`/`*_WRAPPER` names), which would let a command run arbitrary code. `deny` and `prompt` rules always check segments both with and without leading bare `KEY=VALUE` assignments, so `FOO=1 rm -rf build` cannot bypass a `match: "rm -rf *"` restriction. Command wrappers are not unwrapped: `env FOO=1 rm -rf build` or `nice rm -rf build` does not start with `rm`, so it does not match that rule.
 
+Two git cases read words instead of raw text, for a standalone literal command. In a `deny` or `prompt` rule that starts `git -C * <subcommand>` or `git -* <subcommand>`, the `*` covers only what precedes the subcommand of a `git -C <dir>` command, so `git -C * push*` does not match `git -C repo stash push`; this applies when the command runs `add`, `branch`, `commit`, `diff`, `log`, `show`, `stash`, `status` or `tag`. And an `allow` rule for a config read (`git config --get *`) also covers the same read with `--default` or a value type (`--type`, `--bool`, `--int` and the like). It needs an explicit `--get`, `--get-all`, `--get-regexp` or `--list`; a write never qualifies.
+
 By default, an `allow` rule must match the entire command and cannot approve a compound line. Set `bash.allowCompoundCommands: true` to also evaluate conservative chains of two or more literal commands joined only by `&&`:
 
 ```yaml
