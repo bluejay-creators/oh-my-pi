@@ -130,6 +130,12 @@ const DELETIONS: Record<string, (args: readonly string[]) => GitDeletion | undef
 	tag: tagDeletion,
 };
 
+/** Most refs one command may delete to have each looked at alone; the time grows with their square. */
+const MAX_DELETED_REFS = 500;
+
+/** Stands in for the pattern when a command deletes more refs than are looked at. */
+export const TOO_MANY_DELETIONS = `(more than ${MAX_DELETED_REFS} git refs deleted at once; split the command)`;
+
 /**
  * Other spellings of the git command in `argv`, for `deny` and `prompt` rules only:
  *
@@ -139,10 +145,10 @@ const DELETIONS: Record<string, (args: readonly string[]) => GitDeletion | undef
  *   form, with and without the global options, so a rule on `git branch -D main` sees
  *   `git -C repo branch -D topic main`.
  *
- * Empty when `argv` is no git command or has nothing to add. An `allow` must never be judged on these:
+ * Empty when `argv` is no git command or has nothing to add; `undefined` when it deletes too many refs. An `allow` must never be judged on these:
  * they leave out words the command has.
  */
-export function gitRestrictionSpellings(argv: readonly string[]): string[][] {
+export function gitRestrictionSpellings(argv: readonly string[]): string[][] | undefined {
 	if (argv.length < 2 || commandBasename(argv[0]!) !== "git") return [];
 	let start = 1;
 	while (start < argv.length && argv[start]!.startsWith("-")) {
@@ -155,6 +161,7 @@ export function gitRestrictionSpellings(argv: readonly string[]): string[][] {
 	const subcommand = args[0]!;
 	const deletion = Object.hasOwn(DELETIONS, subcommand) ? DELETIONS[subcommand]!(args) : undefined;
 	if (!deletion) return spellings;
+	if (deletion.refs.length > MAX_DELETED_REFS) return undefined;
 	const deleted = new Set(deletion.refs);
 	// A rule may be written with or without the global options.
 	const prefixes = start > 1 ? [["git"], ["git", ...argv.slice(1, start)]] : [["git"]];

@@ -19,7 +19,7 @@ function decide(command: string, rules: [string, Policy][], shell = "/bin/bash",
 	return decision.policy === "allow" ? "allow" : `${decision.policy} ${decision.reason?.split(": ")[1]}`;
 }
 
-const spell = (command: string) => gitRestrictionSpellings(command.split(" ")).map(words => words.join(" "));
+const spell = (command: string) => (gitRestrictionSpellings(command.split(" ")) ?? []).map(words => words.join(" "));
 
 describe("gitRestrictionSpellings", () => {
 	it.each([
@@ -204,5 +204,56 @@ describe("restrictions on every ref a git command deletes", () => {
 
 	it("takes a forced deletion for a deletion", () => {
 		expect(decide("git branch -D topic main", [["git branch -d main", "deny"]])).toBe("deny git branch -d main");
+	});
+});
+
+describe("commands that delete very many refs", () => {
+	const refs = (count: number) => Array.from({ length: count }, (_, index) => `topic-${index}`).join(" ");
+	const rules: [string, Policy][] = [
+		["git branch -D main", "deny"],
+		["git push --delete origin main", "prompt"],
+		["git *", "allow"],
+	];
+
+	it("still looks at each of a few hundred, quickly", () => {
+		const many: [string, Policy][] = Array.from({ length: 2_900 }, (_, i) => [`git -C * verb-${i} *`, "prompt"]);
+		const started = performance.now();
+		expect(decide(`git -C /r branch -D ${refs(400)} main`, [...many, ...rules])).toBe("deny git branch -D main");
+		expect(decide(`cd /r; git push -d origin ${refs(400)} main`, [...many, ["git push -d * main", "deny"]])).toBe(
+			"deny git push -d * main",
+		);
+		expect(performance.now() - started).toBeLessThan(4_000);
+	});
+
+	const refused = "deny (more than 500 git refs deleted at once; split the command)";
+
+	it("refuses more than it looks at, when a rule could forbid one of them", () => {
+		expect(decide(`git branch -D ${refs(600)}`, rules)).toBe(refused);
+		expect(decide(`cd /r && git branch -D ${refs(600)}`, rules)).toBe(refused);
+		expect(decide(`sudo git branch -D ${refs(600)} | cat`, rules)).toBe(refused);
+	});
+
+	it("asks when rules only ask, and leaves it alone when no rule restricts git", () => {
+		const count = `git push -d origin ${refs(600)}`;
+		expect(decide(count, [rules[1]!, rules[2]!])).toBe(refused.replace("deny", "prompt"));
+		expect(decide(count, [["rm *", "deny"], rules[2]!])).toBe("allow");
+		expect(decide(count, [rules[2]!, rules[0]!])).toBe("allow");
+	});
+
+	it("counts all steps of a chain together", () => {
+		const step = `git -C /r push -d origin ${refs(450)}`;
+		for (const compound of [true, false]) {
+			expect(
+				decide(
+					Array(12)
+						.fill(step)
+						.map((text, i) => text.replace("/r", `/r${i}`))
+						.join(" && "),
+					rules,
+					"/bin/bash",
+					compound,
+				),
+			).toBe(refused);
+		}
 	});
 });
