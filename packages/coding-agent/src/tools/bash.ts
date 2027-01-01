@@ -37,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	compileNotifyPattern,
 	FOREGROUND_WINDOW_MS,
@@ -111,6 +112,14 @@ import {
 	isQuotedParameterAllowEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
+import {
+	DD_TO_DEVICE,
+	FETCH_PIPED_TO_SHELL,
+	NETCAT_EXEC,
+	RM_NO_PRESERVE_ROOT,
+	RM_PROTECTED_ROOT,
+} from "./bash-critical-scan";
+import { candidateBashRules, rawSegmentSpellings } from "./bash-rule-index";
 import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
 	extractLeadingCdTarget,
@@ -173,18 +182,6 @@ export function wrapShellLineForClientTerminal(
 	return { command: shellConfig.shell, args: [...shellConfig.args, finalLine] };
 }
 
-// Scan complete operands so a protected target can follow ordinary paths, but
-// never borrow an operand from a later shell command.
-const RM_WORD = /(?!#)(?:[^\s;&|()<>"'`\\]|\\[^\n]|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')+/u;
-// Include individual home roots and the macOS backing paths for /etc and /var.
-const RM_PROTECTED_TARGET =
-	/(?:\/+(?:\.\/+)*(?:(?:Applications|bin|boot|dev|etc|lib(?:32|64|x32)?|opt|proc|root|sbin|sys|usr|var|Library|System|(?:home|Users)(?:\/+[^/\s;&|()<>"'`\\]+)?|private(?:\/+(?:etc|var))?)(?:\/+\.)*(?:\/+\*?)?|[.*])?|(?:~|\$(?:HOME|\{HOME\}))(?:\/+\.)*(?:\/+\*?)?)/u;
-const CRITICAL_RM_PATTERN = new RegExp(
-	String.raw`\brm[ \t]+(?:-[^\s;&|()<>"'\x60]+[ \t]+)*(?:-[a-z]*[rf][a-z]*|--recursive|--force)[ \t]+` +
-		String.raw`(?:${RM_WORD.source}[ \t]+)*?(["']?)${RM_PROTECTED_TARGET.source}\1(?=["'\x60]?(?:[\s;&|()<>]|$))`,
-	"iu",
-);
-
 /**
  * Bash patterns flagged as safety critical for approval policy.
  *
@@ -192,12 +189,12 @@ const CRITICAL_RM_PATTERN = new RegExp(
  * prompt even when the user allows bash.
  * New patterns should target shapes that are virtually never legitimate in automation.
  */
-export const CRITICAL_BASH_PATTERNS = [
+export const CRITICAL_BASH_PATTERNS: readonly { test(text: string): boolean }[] = [
 	// Recursive/forced removal of the filesystem, system-directory, or home roots.
-	CRITICAL_RM_PATTERN,
+	RM_PROTECTED_ROOT,
 	// `--no-preserve-root` defeats coreutils' own refusal to recurse on `/`, so it is critical
 	// wherever it appears — including forms this list would otherwise reach only via the target.
-	/\brm\s+(?:-\S+\s+)*--no-preserve-root\b/i,
+	RM_NO_PRESERVE_ROOT,
 	/\bsudo\s+rm\b/i, // any `sudo rm`.
 	/\bchmod\s+-R\s+[0-7]+\s+\//i, // `chmod -R 777 /`.
 	/\bchmod\s+-R\s+[ugoa+\-=rwxXst,]+\s+\//, // `chmod -R u+x /`, `chmod -R u+rwx,o+w /etc` (symbolic mode, root target).
@@ -211,7 +208,7 @@ export const CRITICAL_BASH_PATTERNS = [
 	/\bmkfs(\.|\b)/i, // format filesystem.
 	// dd to a device. Write-only pseudo-device sinks (`of=/dev/null`, `/dev/stdout`, `/dev/fd/1`, …) are
 	// excluded: they cannot destroy data, and `dd … of=/dev/null` is the standard read-throughput idiom.
-	/\bdd\s+if=.+of=\/dev\/(?!(?:null|zero|stdout|stderr|tty|fd\/\d+)(?:[\s;&|)<>]|$))/i,
+	DD_TO_DEVICE,
 	/\bshred\s+\/dev\//i,
 	/\bcryptsetup\b/i,
 
@@ -220,7 +217,7 @@ export const CRITICAL_BASH_PATTERNS = [
 	/\btee\s+(?:-a\s+)?\/etc\/(?:passwd|shadow|sudoers)\b/i, // `tee /etc/passwd`, `tee -a /etc/sudoers`.
 
 	// Remote-fetch-then-execute (curl/wget piped to a shell or process-subbed).
-	/\b(?:curl|wget|fetch)\b[^|]*\|\s*(?:bash|sh|zsh|fish)\b/i,
+	FETCH_PIPED_TO_SHELL,
 	// Process-sub variants — `bash <(curl …)`, `source <(curl …)`, `. <(curl …)`. `.` and `source` are
 	// anchored to a command boundary so `find . -name` and similar don't false-positive.
 	/(?:^|[\s;&|(])(?:bash|sh|zsh|source|\.)\s+<\(\s*(?:curl|wget|fetch)\b/i,
@@ -235,11 +232,23 @@ export const CRITICAL_BASH_PATTERNS = [
 	/(?:^|[\s;&|(])init\s+0\b/i,
 
 	// Network-shell exfil.
-	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
-] as const;
+	NETCAT_EXEC, // `nc -e` / `nc -c`.
+];
 
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
+}
+
+const normalizedCommands = new LRUCache<string, string>({ max: 8 });
+
+/** {@link normalizeBashApprovalPattern} for a command, which is matched against many rules in a row. */
+function normalizeBashCommand(command: string): string {
+	let normalized = normalizedCommands.get(command);
+	if (normalized === undefined) {
+		normalized = normalizeBashApprovalPattern(command);
+		normalizedCommands.set(command, normalized);
+	}
+	return normalized;
 }
 
 /**
@@ -298,7 +307,7 @@ function getBashApprovalPatternRules(value: unknown): BashApprovalPatternRule[] 
 }
 
 function commandMatchesBashApprovalPattern(command: string, pattern: string): boolean {
-	const normalizedCommand = normalizeBashApprovalPattern(command);
+	const normalizedCommand = normalizeBashCommand(command);
 	if (normalizedCommand.length === 0) return false;
 	return bashApprovalPatternMatches(pattern, normalizedCommand);
 }
@@ -329,6 +338,21 @@ function fallbackBashRestrictionSegments(command: string): string[] {
 	return candidates;
 }
 
+/** Whether a pattern's first word names an executable, so the rest is matched against its arguments. */
+function hasExecutablePatternToken(pattern: string): boolean {
+	const firstToken = pattern.split(" ", 1)[0]!;
+	return (
+		pattern.includes(" ") &&
+		!firstToken.includes("=") &&
+		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken))
+	);
+}
+
+/** Whether `analysis` lets a pattern with an executable be matched against argv instead of the text. */
+function hasArgvView(analysis: BashApprovalAnalysis | null | undefined, dialect: "bash" | "zsh" | undefined): boolean {
+	return !!dialect && !!analysis?.valid && (!!analysis.single?.expansionFree || !!analysis.andChain);
+}
+
 // `deny`/`prompt` matching: the rule fires when its glob matches the whole
 // command or any single segment of a compound command.
 function commandSegmentMatchesBashApprovalPattern(
@@ -338,36 +362,77 @@ function commandSegmentMatchesBashApprovalPattern(
 	analysis?: BashApprovalAnalysis | null,
 	dialect?: "bash" | "zsh",
 ): boolean {
-	const firstToken = pattern.split(" ", 1)[0]!;
-	const hasExecutableToken =
-		pattern.includes(" ") &&
-		!firstToken.includes("=") &&
-		(!firstToken.includes("*") || /^\*\/[^/ ]+$/.test(firstToken));
+	const hasExecutableToken = hasExecutablePatternToken(pattern);
 	if (hasExecutableToken && analysis?.valid && analysis.single?.expansionFree && dialect) {
 		return argvScopedBashPatternMatches(pattern, analysis.single.argv, dialect, analysis.single.text);
 	}
 	if (hasExecutableToken && analysis?.valid && analysis.andChain && dialect) {
-		const candidates = analysis.andChain.flatMap(clause =>
-			clause.simple?.expansionFree ? [{ argv: clause.simple.argv, raw: clause.simple.text }] : [],
-		);
-		if (candidates.some(({ argv, raw }) => argvScopedBashPatternMatches(pattern, argv, dialect, raw))) {
-			return true;
+		for (const { simple } of analysis.andChain) {
+			if (simple?.expansionFree && argvScopedBashPatternMatches(pattern, simple.argv, dialect, simple.text))
+				return true;
 		}
 		return (
 			!/["']/u.test(pattern) &&
-			normalizeBashApprovalPattern(command).length > 0 &&
+			normalizeBashCommand(command).length > 0 &&
 			bashApprovalPatternMatches(pattern, command)
 		);
 	}
-	const normalizedCommand = normalizeBashApprovalPattern(command);
+	const normalizedCommand = normalizeBashCommand(command);
 	if (normalizedCommand.length === 0) return false;
 	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
 	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
 }
 
+/**
+ * Every text {@link commandSegmentMatchesBashApprovalPattern} holds a pattern against for these arguments,
+ * for {@link candidateBashRules}. A text missing here would hide a rule that matches it.
+ */
+function restrictionMatchTexts(
+	command: string,
+	restrictionSegments: readonly string[],
+	analysis: BashApprovalAnalysis | null | undefined,
+	dialect: "bash" | "zsh" | undefined,
+): string[] {
+	const texts = [command, normalizeBashCommand(command), ...restrictionSegments];
+	if (!analysis?.valid || !dialect) return texts;
+	for (const simple of [analysis.single, ...(analysis.andChain ?? []).map(clause => clause.simple)]) {
+		if (!simple?.expansionFree) continue;
+		for (const view of argvExecutionViews(simple.argv, dialect, "")) {
+			texts.push(view.joined);
+			if (view.raw) texts.push(normalizeBashApprovalPattern(view.raw));
+		}
+	}
+	return texts;
+}
+
 interface ApprovalExecutionView {
 	argv: readonly string[];
 	raw: string;
+}
+
+/** An execution view with the joined forms patterns are matched against. */
+interface JoinedExecutionView extends ApprovalExecutionView {
+	joined: string;
+	joinedArgs: string;
+}
+
+const executionViews = new WeakMap<readonly string[], Map<string, JoinedExecutionView[]>>();
+
+/** {@link approvalExecutionViews} of a whole command, kept while its analysis lives: every rule asks for them. */
+function argvExecutionViews(argv: readonly string[], dialect: "bash" | "zsh", raw: string): JoinedExecutionView[] {
+	let byRaw = executionViews.get(argv);
+	if (!byRaw) executionViews.set(argv, (byRaw = new Map()));
+	const key = `${dialect} ${raw}`;
+	let views = byRaw.get(key);
+	if (!views) {
+		views = approvalExecutionViews(argv, dialect, raw, 1).map(view => ({
+			...view,
+			joined: view.argv.join(" "),
+			joinedArgs: view.argv.slice(1).join(" "),
+		}));
+		byRaw.set(key, views);
+	}
+	return views;
 }
 
 /** Executable views along ordinary wrappers and inline shell scripts, outermost first. */
@@ -454,23 +519,21 @@ function argvScopedBashPatternMatches(
 	raw: string,
 ): boolean {
 	const hasQuotes = /["']/u.test(pattern);
-	const views = approvalExecutionViews(argv, dialect, hasQuotes ? raw : "", 1);
+	const views = argvExecutionViews(argv, dialect, hasQuotes ? raw : "");
 	return views.some(
-		view => argvViewBashPatternMatches(pattern, view.argv) || commandMatchesBashApprovalPattern(view.raw, pattern),
+		view => argvViewBashPatternMatches(pattern, view) || commandMatchesBashApprovalPattern(view.raw, pattern),
 	);
 }
 
-function argvViewBashPatternMatches(pattern: string, unwrapped: readonly string[]): boolean {
+function argvViewBashPatternMatches(pattern: string, view: JoinedExecutionView): boolean {
+	const unwrapped = view.argv;
 	if (unwrapped.length === 0) return false;
 	const firstSpace = pattern.indexOf(" ");
 	if (firstSpace < 0) return bashApprovalPatternMatches(pattern, unwrapped[0]!);
 	const first = pattern.slice(0, firstSpace);
 	if (!first.endsWith("*")) {
 		const rest = pattern.slice(firstSpace + 1);
-		return (
-			bashApprovalPatternMatches(first, unwrapped[0]!) &&
-			bashApprovalPatternMatches(rest, unwrapped.slice(1).join(" "))
-		);
+		return bashApprovalPatternMatches(first, unwrapped[0]!) && bashApprovalPatternMatches(rest, view.joinedArgs);
 	}
 	// A wildcard-adjacent space may be absorbed by the executable-side glob. All other
 	// spaces delimit command words from argument words. Every candidate stays anchored
@@ -481,7 +544,7 @@ function argvViewBashPatternMatches(pattern: string, unwrapped: readonly string[
 		const head = words.slice(0, index).join(" ").trimEnd();
 		const rest = words.slice(index).join(" ").trimStart();
 		const adjusted = rest ? `${head} ${words[index - 1]!.endsWith("*") ? "" : "*"}${rest}` : head;
-		if (bashApprovalPatternMatches(adjusted, unwrapped.join(" "))) return true;
+		if (bashApprovalPatternMatches(adjusted, view.joined)) return true;
 	}
 	return false;
 }
@@ -544,32 +607,12 @@ function simpleCommandAllowsRule(
 	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
 }
 
-/** Find the raw command segment that produced an analyzer's decoded view. */
-function rawRestrictionSegment(tokens: ReturnType<typeof lexShellCommand>, decoded: string): string | undefined {
-	for (let start = 0; start < tokens.length; start++) {
-		if (tokens[start]!.kind !== "word") continue;
-		let offset = 0;
-		for (let end = start; end < tokens.length; end++) {
-			const token = tokens[end]!;
-			if (token.kind === "separator") {
-				if (/[\n;&|)]/.test(token.raw)) break;
-				if (token.raw.includes("(")) break;
-				continue;
-			}
-			// Each decoded word extends the same candidate. A mismatched prefix cannot be
-			// repaired by later words; only materialize the raw spelling on an exact match.
-			if (!decoded.startsWith(token.value, offset)) break;
-			offset += token.value.length;
-			if (offset === decoded.length)
-				return tokens
-					.slice(start, end + 1)
-					.map(token => token.raw)
-					.join("");
-			if (decoded[offset] !== " ") break;
-			offset++;
-		}
-	}
-	return undefined;
+/** Every text {@link simpleCommandAllowsRule} holds an `allow` rule against, for {@link candidateBashRules}. */
+function allowMatchTexts(command: string, simple: ApprovalSimpleCommand | undefined): string[] {
+	const texts = simple
+		? [simple.text, simple.withoutAssignsText]
+		: [command, withoutLeadingEnvironmentAssignments(command.trimStart()) ?? ""];
+	return texts.map(normalizeBashApprovalPattern);
 }
 
 /** Clause argv is authoritative for its quote-decoded restriction segment. */
@@ -577,10 +620,10 @@ function restrictionSegmentAnalysis(
 	analysis: BashApprovalAnalysis,
 	segment: string,
 	dialect: "bash" | "zsh",
+	clause: ApprovalAndClause | undefined,
 	rawSegment: (decoded: string) => string | undefined,
 ): BashApprovalAnalysis {
 	if (analysis.single?.text === segment) return analysis;
-	const clause = analysis.andChain?.find(clause => clause.restrictionSegments.includes(segment));
 	if (clause) {
 		return clause.simple?.expansionFree ? analyzeBashApproval(clause.text, dialect) : clauseApprovalAnalysis(clause);
 	}
@@ -594,42 +637,72 @@ function findNonCompoundBashRestrictionRule(
 	analysis: BashApprovalAnalysis | null,
 	dialect: "bash" | "zsh" | null,
 ): BashApprovalPatternRule | undefined {
-	let tokens: ReturnType<typeof lexShellCommand> | undefined;
-	let analyzed: Map<string, BashApprovalAnalysis> | undefined;
-	const rawSegment = (segment: string) => rawRestrictionSegment((tokens ??= lexShellCommand(command)), segment);
+	const distinctSegments = new Set(segments);
+	const clauseOf = new Map<string, ApprovalAndClause>();
+	for (const clause of analysis?.andChain ?? []) {
+		for (const segment of clause.restrictionSegments) if (!clauseOf.has(segment)) clauseOf.set(segment, clause);
+	}
+	let spellings: Map<string, string> | undefined;
+	const rawSegment = (segment: string) =>
+		(spellings ??= rawSegmentSpellings(lexShellCommand(command), distinctSegments)).get(segment);
 	const analyzeSegment = (segment: string): BashApprovalAnalysis | null => {
 		if (!dialect) return null;
-		const cached = analyzed?.get(segment);
-		if (cached) return cached;
-		const result = analysis?.valid
-			? restrictionSegmentAnalysis(analysis, segment, dialect, rawSegment)
+		return analysis?.valid
+			? restrictionSegmentAnalysis(analysis, segment, dialect, clauseOf.get(segment), rawSegment)
 			: analyzeBashApproval(segment, dialect);
-		(analyzed ??= new Map()).set(segment, result);
-		return result;
 	};
-	const segmentMatch = (segment: string, rule: BashApprovalPatternRule): boolean =>
-		commandSegmentMatchesBashApprovalPattern(
-			segment,
-			rule.match,
-			[segment],
-			analyzeSegment(segment),
-			dialect ?? undefined,
-		);
+	const firstRules: BashApprovalPatternRule[] = [];
+	const segmentRules = new Set<BashApprovalPatternRule>();
+	// Rules whose glob matches a segment's text, though the segment's own argv says they do not apply to it.
+	const textOnlyRules = new Set<BashApprovalPatternRule>();
+	for (const segment of distinctSegments) {
+		const own = analyzeSegment(segment);
+		let first: BashApprovalPatternRule | undefined;
+		for (const rule of candidateBashRules(
+			rules,
+			restrictionMatchTexts(segment, [segment], own, dialect ?? undefined),
+		)) {
+			if (rule.approval === "allow" || (first && segmentRules.has(rule))) continue;
+			if (commandSegmentMatchesBashApprovalPattern(segment, rule.match, [segment], own, dialect ?? undefined)) {
+				segmentRules.add(rule);
+				first ??= rule;
+			} else if (bashApprovalPatternMatches(rule.match, segment)) {
+				textOnlyRules.add(rule);
+			}
+		}
+		if (first) firstRules.push(first);
+	}
+	// A rule that the command matches, but no segment does, spans several segments.
+	const wholeRules = new Set<BashApprovalPatternRule>();
+	const addWholeRules = (text: string, own: BashApprovalAnalysis | null): void => {
+		for (const rule of candidateBashRules(rules, restrictionMatchTexts(text, [], own, dialect ?? undefined))) {
+			if (rule.approval === "allow" || segmentRules.has(rule) || wholeRules.has(rule)) continue;
+			if (commandSegmentMatchesBashApprovalPattern(text, rule.match, [], own, dialect ?? undefined)) {
+				wholeRules.add(rule);
+			}
+		}
+	};
+	if (analysis?.valid && !analysis.single?.expansionFree && analysis.andChain) {
+		// Each clause's argv is held only against the rules it could match, then the text against the others.
+		for (const clause of analysis.andChain) addWholeRules("", { ...analysis, andChain: [clause] });
+		addWholeRules(command, { ...analysis, andChain: [] });
+	} else {
+		addWholeRules(command, analysis);
+	}
+	const usesText = (rule: BashApprovalPatternRule): boolean =>
+		normalizeBashCommand(command).length > 0 &&
+		!(hasExecutablePatternToken(rule.match) && hasArgvView(analysis, dialect ?? undefined));
 	let promptRule: BashApprovalPatternRule | undefined;
 	for (const rule of rules) {
-		if (
-			rule.approval !== "allow" &&
-			commandSegmentMatchesBashApprovalPattern(command, rule.match, segments, analysis, dialect ?? undefined) &&
-			!segments.some(segment => segmentMatch(segment, rule))
-		) {
+		if (rule.approval === "allow" || segmentRules.has(rule)) continue;
+		if (wholeRules.has(rule) || (textOnlyRules.has(rule) && usesText(rule))) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
 		}
 	}
-	for (const segment of segments) {
-		const segmentRule = rules.find(rule => rule.approval !== "allow" && segmentMatch(segment, rule));
-		if (segmentRule?.approval === "deny") return segmentRule;
-		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
+	for (const segmentRule of firstRules) {
+		if (segmentRule.approval === "deny") return segmentRule;
+		promptRule ??= segmentRule;
 	}
 	return promptRule;
 }
@@ -643,7 +716,11 @@ function matchAllowOrRestrictionRule(
 	analysis?: BashApprovalAnalysis | null,
 	dialect?: "bash" | "zsh",
 ): BashApprovalPatternRule | undefined {
-	return rules.find(rule =>
+	const candidates = candidateBashRules(rules, [
+		...restrictionMatchTexts(command, restrictionSegments, analysis, dialect),
+		...allowMatchTexts(command, simple),
+	]);
+	return candidates.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
 			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
@@ -661,8 +738,8 @@ const EXPANSION_SOURCE_RE = /[$`]/u;
  */
 const PARAMETER_WORD_EXPANSION_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^{}]*)\}/gu;
 
-/** A here-document operator at the start of a string: `<<` or `<<-`, then the delimiter, quoted or not. */
-const HEREDOC_OPERATOR_RE = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))/u;
+/** A here-document operator at `lastIndex`: `<<` or `<<-`, then the delimiter, quoted or not. */
+const HEREDOC_OPERATOR_RE = /<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))/uy;
 
 /** Index just past the backquote that closes a span starting at `start`, or the end of `text`. */
 function backquotedEnd(text: string, start: number): number {
@@ -725,7 +802,8 @@ function commandSubstitutionEnd(text: string, start: number): number {
 		} else if (ch === "`") {
 			i = backquotedEnd(text, i + 1);
 		} else if (ch === "<" && text.startsWith("<<", i) && text[i + 2] !== "<") {
-			const operator = HEREDOC_OPERATOR_RE.exec(text.slice(i));
+			HEREDOC_OPERATOR_RE.lastIndex = i;
+			const operator = HEREDOC_OPERATOR_RE.exec(text);
 			if (operator) {
 				heredocs.push({ delimiter: operator[2] ?? operator[3] ?? operator[4]!, stripTabs: operator[1] === "-" });
 				i += operator[0].length;
@@ -814,6 +892,36 @@ function clauseApprovalAnalysis(clause: ApprovalAndClause): BashApprovalAnalysis
 	};
 }
 
+/**
+ * How much text a command may give the rules to judge. Each segment is matched on its own, and one inside
+ * nested substitutions repeats the text of those inside it, so a short command can still hold very much.
+ * This is about a second of work, during which the terminal does not respond; ordinary commands, scripts
+ * in here-documents included, stay far below it. Above it a command always needs approval.
+ */
+const MAX_JUDGED_TEXT = 4_000_000;
+/** What judging one more segment costs, in characters of text. */
+const SEGMENT_TEXT_COST = 250;
+
+/** Up to this many times {@link MAX_JUDGED_TEXT}, a command is still held against the `deny` rules alone. */
+const DENY_ONLY_FACTOR = 2;
+
+/** How much text the rules have to judge, in units of {@link MAX_JUDGED_TEXT}; above 1 is too long. */
+function judgedLoad(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	extraSegments: readonly string[] = [],
+): number {
+	const segments = new Set(extraSegments);
+	for (const segment of analysis?.valid ? analysis.restrictionSegments : []) segments.add(segment);
+	// Without a complete parse the tokenizer's segments are judged too.
+	if (!analysis?.valid || analysis.restrictionIncomplete) {
+		for (const segment of fallbackBashRestrictionSegments(command)) segments.add(segment);
+	}
+	let text = command.length;
+	for (const segment of segments) text += segment.length + SEGMENT_TEXT_COST;
+	return text / MAX_JUDGED_TEXT;
+}
+
 function resolveClauseRule(
 	clause: ApprovalAndClause,
 	literalEligible: boolean,
@@ -866,7 +974,7 @@ function findBashApprovalPatternRule(
 		}
 		// Plain double-quoted parameters in arguments: an `allow` may vouch for the command, but only
 		// once no `deny` or `prompt` rule matches, whatever the list order.
-		return rules.find(
+		return candidateBashRules(rules, allowMatchTexts(command, simple)).find(
 			rule => rule.approval === "allow" && simpleCommandAllowsRule(command, simple, rule, allowedEnvVars),
 		);
 	}
@@ -904,7 +1012,7 @@ function resolveBashPatternDecision(
 ): BashPatternDecision {
 	if (compoundClauses) {
 		let promptRule: BashApprovalPatternRule | undefined;
-		for (const rule of patternRules) {
+		for (const rule of candidateBashRules(patternRules, [normalizeBashCommand(command)])) {
 			if (
 				rule.approval !== "allow" &&
 				commandMatchesBashApprovalPattern(command, rule.match) &&
@@ -1350,6 +1458,34 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			compoundSegments && analysis?.andChain
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
+		const load =
+			policy.rules.length + authority.rules.length > 0
+				? judgedLoad(patternCommand, analysis, extraRestrictionSegments)
+				: 0;
+		if (load > 1) {
+			// Nobody can see in a command this long that a rule forbids one of its steps, so that stays a refusal.
+			const refusal = (why: string) =>
+				({ tier: "exec", override: true, policy: "deny", reason: `Too long to check${why}; split it` }) as const;
+			if (load > DENY_ONLY_FACTOR) return refusal("");
+			for (const { rules, allowedEnvVars } of new Set([authority, policy])) {
+				const forbidden = resolveBashPatternDecision(
+					patternCommand,
+					analysis,
+					dialect,
+					extraRestrictionSegments,
+					compoundClauses,
+					rules.filter(rule => rule.approval === "deny"),
+					allowedEnvVars,
+				);
+				if (forbidden.kind === "deny") return refusal(`, and a step matches bash pattern: ${forbidden.rule.match}`);
+			}
+			return {
+				tier: "exec",
+				override: true,
+				policy: "prompt",
+				reason: "Too long to check against the bash patterns",
+			};
+		}
 		const decision = resolveBashPatternDecision(
 			patternCommand,
 			analysis,
@@ -1448,6 +1584,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!dialect) return null;
 		const analysis = analyzeBashApproval(command, dialect);
 		if (!analysis.valid || analysis.hasControlChars || analysis.hasComment || !analysis.andChain) return null;
+		if (judgedLoad(command, analysis) > 1) return null;
 		const clauses = analysis.andChain;
 		const { session: policy, authority } = this.#patternPolicies();
 		const clauseRestrictions = clauses.map(clause =>
@@ -1455,7 +1592,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		);
 		// Whole-chain restrictions apply to the complete chain rather than individual segments.
 		for (const rules of authority === policy ? [policy.rules] : [authority.rules, policy.rules]) {
-			for (const rule of rules) {
+			for (const rule of candidateBashRules(rules, [normalizeBashCommand(command)])) {
 				if (
 					rule.approval !== "allow" &&
 					commandMatchesBashApprovalPattern(command, rule.match) &&
