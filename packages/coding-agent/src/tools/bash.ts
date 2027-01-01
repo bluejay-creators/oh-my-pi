@@ -120,6 +120,7 @@ import {
 	RM_PROTECTED_ROOT,
 } from "./bash-critical-scan";
 import { gitRestrictionSpellings, TOO_MANY_DELETIONS } from "./bash-git-restrictions";
+import { plainGitConfigRead, ruleNamesOtherGitSubcommand } from "./bash-git-rule-words";
 import { candidateBashRules, rawSegmentSpellings } from "./bash-rule-index";
 import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
@@ -602,6 +603,8 @@ function simpleCommandAllowsRule(
 	) {
 		return true;
 	}
+	const plainRead = plainGitConfigRead(simple);
+	if (plainRead !== undefined && commandMatchesBashApprovalPattern(plainRead, rule.match)) return true;
 	if (!hasLeadingEnv) return false;
 	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
@@ -611,7 +614,7 @@ function simpleCommandAllowsRule(
 /** Every text {@link simpleCommandAllowsRule} holds an `allow` rule against, for {@link candidateBashRules}. */
 function allowMatchTexts(command: string, simple: ApprovalSimpleCommand | undefined): string[] {
 	const texts = simple
-		? [simple.text, simple.withoutAssignsText]
+		? [simple.text, simple.withoutAssignsText, plainGitConfigRead(simple) ?? ""]
 		: [command, withoutLeadingEnvironmentAssignments(command.trimStart()) ?? ""];
 	return texts.map(normalizeBashApprovalPattern);
 }
@@ -811,7 +814,8 @@ function matchAllowOrRestrictionRule(
 	const matched = candidates.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
+			: !ruleNamesOtherGitSubcommand(rule.match, simple) &&
+				commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
 	);
 	if (matched?.approval === "deny") return matched;
 	const restriction = findGitSpellingRestriction(
