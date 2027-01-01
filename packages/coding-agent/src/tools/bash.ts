@@ -119,6 +119,7 @@ import {
 	RM_NO_PRESERVE_ROOT,
 	RM_PROTECTED_ROOT,
 } from "./bash-critical-scan";
+import { gitRestrictionSpellings, TOO_MANY_DELETIONS } from "./bash-git-restrictions";
 import { candidateBashRules, rawSegmentSpellings } from "./bash-rule-index";
 import { signalGuardReason, signalGuardRule } from "./bash-signal-guard";
 import {
@@ -630,12 +631,88 @@ function restrictionSegmentAnalysis(
 	return analyzeBashApproval(rawSegment(segment) ?? segment, dialect);
 }
 
+/** The decoded words of the command in a restriction segment, given as `raw` source text. */
+function restrictionSegmentWords(raw: string, dialect: "bash" | "zsh" | null): readonly (readonly string[])[] {
+	const analysis = dialect ? analyzeBashApproval(raw, dialect) : null;
+	if (!analysis?.valid) return tokenizeShellSegments(raw);
+	const simple = analysis.single;
+	// A segment that is no simple command (a redirection, say) comes with one for each command in it.
+	if (!simple) return [];
+	// The analyzer leaves a word that holds an expansion raw, quotes included.
+	return simple.expansionFree ? [simple.argv] : tokenizeShellSegments(withoutCommandSubstitutions(simple.text));
+}
+
+/** How many git spellings may still be held against the rules, shared by all steps of one command. */
+interface GitSpellingBudget {
+	left: number;
+}
+
+function gitSpellingBudget(): GitSpellingBudget {
+	return { left: 20_000 };
+}
+
+/**
+ * The `deny` or `prompt` rule that decides another spelling of a git command in `commands` (see
+ * {@link gitRestrictionSpellings}). The first rule that matches a spelling decides it, and a `deny` on any
+ * of them wins. Only ever adds a restriction, so callers keep a stricter rule they already found.
+ *
+ * `matched` is the rule the command itself matched, if any. The first matching rule decides, so only a
+ * restriction listed before it applies. An `allow` that does not match the spelling was written for the
+ * command's own form (`git -C /repo push origin main`), so it stands against a `prompt`.
+ */
+function findGitSpellingRestriction(
+	commands: readonly (readonly string[])[],
+	rules: readonly BashApprovalPatternRule[],
+	dialect: "bash" | "zsh" | undefined,
+	budget: GitSpellingBudget,
+	{ matched, ignoreAllows = false }: { matched?: BashApprovalPatternRule; ignoreAllows?: boolean },
+): BashApprovalPatternRule | undefined {
+	const seen = new Set<string>();
+	// Every spelling starts with the word `git`; a rule scoped to another executable cannot match.
+	const applies = ({ match, approval }: BashApprovalPatternRule) =>
+		!(ignoreAllows && approval === "allow") && (match.startsWith("git ") || !hasExecutablePatternToken(match));
+	const end = matched ? rules.indexOf(matched) : rules.length;
+	const standing = matched?.approval === "allow" ? matched : undefined;
+	let promptRule: BashApprovalPatternRule | undefined;
+	for (const command of commands) {
+		for (const { argv } of approvalExecutionViews(command, dialect ?? "bash", "")) {
+			const spellings = gitRestrictionSpellings(argv);
+			budget.left -= spellings?.length ?? 0;
+			if (!spellings || budget.left < 0) {
+				// Too many deletions to look at one by one. Asking would hide a ref that a rule protects.
+				const restrictions = rules.slice(0, end).filter(rule => rule.approval !== "allow" && applies(rule));
+				const strictest = restrictions.find(rule => rule.approval === "deny") ?? restrictions[0];
+				if (!strictest) continue;
+				const rule = { match: TOO_MANY_DELETIONS, approval: strictest.approval };
+				if (rule.approval === "deny") return rule;
+				promptRule ??= rule;
+				continue;
+			}
+			for (const spelling of spellings) {
+				const text = normalizeBashApprovalPattern(spelling.join(" "));
+				if (seen.has(text)) continue;
+				seen.add(text);
+				const rule = candidateBashRules(rules, [text]).find(
+					rule => applies(rule) && bashApprovalPatternMatches(rule.match, text),
+				);
+				if (!rule || rules.indexOf(rule) >= end) continue;
+				if (rule.approval === "deny") return rule;
+				if (rule.approval === "prompt" && (!standing || bashApprovalPatternMatches(standing.match, text))) {
+					promptRule ??= rule;
+				}
+			}
+		}
+	}
+	return promptRule;
+}
+
 function findNonCompoundBashRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
 	segments: readonly string[],
 	analysis: BashApprovalAnalysis | null,
 	dialect: "bash" | "zsh" | null,
+	gitSpellings: GitSpellingBudget = gitSpellingBudget(),
 ): BashApprovalPatternRule | undefined {
 	const distinctSegments = new Set(segments);
 	const clauseOf = new Map<string, ApprovalAndClause>();
@@ -704,7 +781,17 @@ function findNonCompoundBashRestrictionRule(
 		if (segmentRule.approval === "deny") return segmentRule;
 		promptRule ??= segmentRule;
 	}
-	return promptRule;
+	const gitRule = findGitSpellingRestriction(
+		Array.from(distinctSegments)
+			.filter(segment => segment.includes("git"))
+			.flatMap(segment => restrictionSegmentWords((analysis?.valid && rawSegment(segment)) || segment, dialect)),
+		rules,
+		dialect ?? undefined,
+		gitSpellings,
+		// As for the segments above, an `allow` does not lift a restriction here.
+		{ ignoreAllows: true },
+	);
+	return gitRule?.approval === "deny" ? gitRule : (promptRule ?? gitRule);
 }
 
 function matchAllowOrRestrictionRule(
@@ -715,16 +802,26 @@ function matchAllowOrRestrictionRule(
 	allowedEnvVars: readonly string[],
 	analysis?: BashApprovalAnalysis | null,
 	dialect?: "bash" | "zsh",
+	gitSpellings: GitSpellingBudget = gitSpellingBudget(),
 ): BashApprovalPatternRule | undefined {
 	const candidates = candidateBashRules(rules, [
 		...restrictionMatchTexts(command, restrictionSegments, analysis, dialect),
 		...allowMatchTexts(command, simple),
 	]);
-	return candidates.find(rule =>
+	const matched = candidates.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
 			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, analysis, dialect),
 	);
+	if (matched?.approval === "deny") return matched;
+	const restriction = findGitSpellingRestriction(
+		simple ? [simple.argv] : tokenizeShellSegments(command),
+		rules,
+		dialect,
+		gitSpellings,
+		{ matched },
+	);
+	return restriction?.approval === "deny" || matched?.approval !== "prompt" ? (restriction ?? matched) : matched;
 }
 
 /** A character that can start an expansion the analyzer leaves raw in its segments. */
@@ -1031,6 +1128,7 @@ function resolveBashPatternDecision(
 			}
 		}
 		let hasUnmatchedSegment = false;
+		const gitSpellings = gitSpellingBudget();
 		for (const clause of compoundClauses) {
 			const segmentRule = matchAllowOrRestrictionRule(
 				clause.text,
@@ -1040,6 +1138,7 @@ function resolveBashPatternDecision(
 				allowedEnvVars,
 				clauseApprovalAnalysis(clause),
 				dialect ?? undefined,
+				gitSpellings,
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
 			if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
